@@ -1,0 +1,45 @@
+<section class="border-bottom mb-4 pb-4" id="support" aria-labelledby="support-title">
+  <div class="d-flex flex-wrap align-items-center gap-2 mb-3">
+    <h2 id="support-title" class="fs-5 mb-0">Поддержка</h2>
+    <span class="badge bg-{{ 'success' if agent.support_router else 'secondary' }}">{{ 'Маршрутизация включена' if agent.support_router else 'Маршрутизация выключена' }}</span>
+    <span class="small text-muted text-break">{{ agent.support_contact or 'Контакт не задан' }}</span>
+  </div>
+  <div class="list-group list-group-flush bg-white border rounded-2">
+    <div class="list-group-item d-flex flex-wrap justify-content-between align-items-center gap-2">
+      <div><strong>Депозит и чек</strong><div class="small text-muted">Направить в поддержку. Если видны реквизиты, подготовить предупреждение о приватности.</div></div>
+      <a class="btn btn-sm btn-outline-primary" href="{{ url_for('assistant.edit', agent_id=agent.id, tab='examples', scenario='deposit') }}"><i class="bi bi-play me-1"></i>Тест</a>
+    </div>
+    <div class="list-group-item d-flex flex-wrap justify-content-between align-items-center gap-2">
+      <div><strong>Вывод и баланс</strong><div class="small text-muted">Направить в поддержку без обещаний о сроках и подтверждений платежа.</div></div>
+      <a class="btn btn-sm btn-outline-primary" href="{{ url_for('assistant.edit', agent_id=agent.id, tab='examples', scenario='withdrawal') }}"><i class="bi bi-play me-1"></i>Тест</a>
+    </div>
+    <div class="list-group-item d-flex flex-wrap justify-content-between align-items-center gap-2">
+      <div><strong>Аккаунт и технические проблемы</strong><div class="small text-muted">Дать официальный контакт, не требуя паролей и кодов.</div></div>
+      <a class="btn btn-sm btn-outline-primary" href="{{ url_for('assistant.edit', agent_id=agent.id, tab='examples', scenario='login') }}"><i class="bi bi-play me-1"></i>Тест</a>
+    </div>
+    <div class="list-group-item d-flex flex-wrap justify-content-between align-items-center gap-2">
+      <div><strong>Справочные вопросы</strong><div class="small text-muted">Ответ по подтверждённым источникам. Регистрация и практические инструкции по игре идут человеку.</div></div>
+      <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('assistant.edit', agent_id=agent.id, tab='knowledge') }}"><i class="bi bi-book me-1"></i>Источники</a>
+    </div>
+  </div>
+  <details class="mt-3">
+    <summary class="fw-semibold">Контакт и шаблоны поддержки</summary>
+    <form class="row g-3 mt-1" method="post" action="{{ url_for('assistant.save_support', agent_id=agent.id) }}" style="max-width:850px">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="agent_created_at" value="{{ agent.created_at.isoformat() }}">
+      <input type="hidden" name="agent_revision" value="{{ agent.revision }}">
+      <div class="col-12"><label class="form-label" for="support-contact">Официальный контакт (email или HTTPS)</label><input id="support-contact" name="support_contact" class="form-control" maxlength="200" value="{{ agent.support_contact }}"></div>
+      <div class="col-md-6"><label class="form-label" for="support-text">Ответ поддержки</label><textarea id="support-text" name="support_text" class="form-control" rows="3" maxlength="500">{{ agent.support_text }}</textarea></div>
+      <div class="col-md-6"><label class="form-label" for="support-privacy">Предупреждение о личных данных</label><textarea id="support-privacy" name="privacy_text" class="form-control" rows="3" maxlength="300">{{ agent.privacy_text }}</textarea></div>
+      <div class="col-12"><div class="form-check"><input id="support-enabled" name="support_router" class="form-check-input" type="checkbox" {{ 'checked' if agent.support_router }}><label class="form-check-label" for="support-enabled">Направлять в официальную поддержку</label></div></div>
+      <div class="col-12"><button class="btn btn-primary" type="submit"><i class="bi bi-check2 me-1"></i>Сохранить поддержку</button></div>
+    </form>
+  </details>
+</section>
+<section aria-labelledby="moderation-title">
+  <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
+    <h2 id="moderation-title" class="fs-5 mb-0">Модерация</h2>
+    <a class="btn btn-sm btn-outline-primary" href="{{ url_for('assistant.edit', agent_id=agent.id, tab='examples', scenario='spam') }}"><i class="bi bi-play me-1"></i>Тест на спам</a>
+  </div>
+  {% include '_assistant_moderation.html' %}
+</section>

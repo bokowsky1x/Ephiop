@@ -14,7 +14,7 @@ from ai_assistant import AIAssistant, policy
 from ai_engine import AnalysisError, analysis_resources, analyze, ask, failure_message, fingerprint, image_content, redact, schema
 from ai_health import checks, telegram_checks
 from ai_knowledge import ingest, source_url_allowed, verified_facts, VisibleText
-from models import Account, AIAgent, AIDecision, AIFact, AIFactHistory, AIMessage, AIUserContext, db
+from models import Account, AIAgent, AIDecision, AIFact, AIFactHistory, AIMessage, AIModerationRule, AIUserContext, db
 
 
 def message(message_id=1, text='Hi', **kwargs):
@@ -276,11 +276,58 @@ class AssistantTests(unittest.TestCase):
         db.session.expire_all()
         self.assertFalse(self.agent.delete_payment_data)
         self.assertTrue(self.agent.delete_personal_data)
-        page = self.client.get(f'/assistant/{self.agent.id}').get_data(as_text=True)
-        self.assertIn('Диагностика', page)
+        page = self.client.get(f'/assistant/{self.agent.id}?tab=settings').get_data(as_text=True)
         self.assertIn('Категории автоудаления', page)
         self.assertIn('Удалить назначение ассистента', page)
         self.assertNotIn('test-only-no-network', page)
+
+    def test_workspace_groups_tools_and_prefills_sandbox(self):
+        self.setup_agent(mode='ASSIST')
+        path = f'/assistant/{self.agent.id}'
+        digest = 'message-snapshot'
+        decision = AIDecision(agent_id=self.agent.id, message_id=42, fingerprint=digest,
+                              agent_revision=0, knowledge_revision=0, state='REVIEW',
+                              intent='DEPOSIT_PROBLEM', action='REPLY', reply='Contact support.', has_image=True)
+        rule = AIModerationRule(agent_id=self.agent.id, title='Инвестиционный спам',
+                                example='Гарантирую доход, напишите в личку.', guidance='Призыв вложить деньги.',
+                                action='DELETE_BAN', enabled=True)
+        db.session.add_all([decision, AIMessage(agent_id=self.agent.id, message_id=42, fingerprint=digest,
+                                               text='<script>demo</script>'), rule])
+        db.session.commit()
+        review = self.client.get(path).get_data(as_text=True)
+        self.assertIn('На проверке', review)
+        self.assertIn('Предложенный ответ', review)
+        self.assertIn('&lt;script&gt;demo&lt;/script&gt;', review)
+        self.assertNotIn('Проверить Telegram', review)
+        self.assertIn('Проверить Telegram', self.client.get(path, query_string={'tab': 'diagnostics'}).get_data(as_text=True))
+        for tab in ('scenarios', 'moderation'):
+            scenarios = self.client.get(path, query_string={'tab': tab}).get_data(as_text=True)
+            self.assertIn('Контакт и шаблоны поддержки', scenarios)
+            self.assertIn('Новое правило с примером', scenarios)
+        sandbox = self.client.get(path, query_string={'tab': 'examples', 'scenario': 'deposit'}).get_data(as_text=True)
+        self.assertIn('Вчера пополнил баланс', sandbox)
+        self.assertIn('value="DEPOSIT_PROBLEM" selected', sandbox)
+        rule_sandbox = self.client.get(path, query_string={'tab': 'examples', 'rule': rule.id}).get_data(as_text=True)
+        self.assertIn(rule.example, rule_sandbox)
+        self.assertIn('value="DELETE_BAN" selected', rule_sandbox)
+        self.assertEqual(self.telegram.sent, [])
+
+    def test_support_form_validates_revision_and_preserves_other_settings(self):
+        self.setup_agent(vision=True, allow_ban=True)
+        path = f'/assistant/{self.agent.id}/support'
+        revision = self.agent.revision
+        fields = dict(csrf_token=self.csrf, agent_created_at=self.agent_created_at,
+                      agent_revision=str(revision), support_router='on', support_contact='support@example.org')
+        response = self.client.post(path, data=fields)
+        self.assertIn('tab=scenarios#support', response.location)
+        db.session.expire_all()
+        self.assertEqual(self.agent.support_contact, 'support@example.org')
+        self.assertEqual(self.agent.revision, revision + 1)
+        self.assertTrue(self.agent.vision and self.agent.allow_ban)
+        self.client.post(path, data={**fields, 'support_contact': 'other@example.org'})
+        self.client.post(path, data={**fields, 'agent_revision': str(revision + 1), 'support_contact': 'http://example.org'})
+        db.session.expire_all()
+        self.assertEqual(self.agent.support_contact, 'support@example.org')
 
     def test_health_reports_resources_offline_and_last_failure(self):
         self.setup_agent()

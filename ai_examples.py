@@ -50,10 +50,10 @@ def validate_approval(example):
         raise ValueError('Эта тема требует проверки человеком')
     if labels['action'] == 'DELETE' and labels['classification'] not in ('PERSONAL_DATA', 'PAYMENT_DATA', 'IDENTITY_DOCUMENT', 'SCAM'):
         if labels['classification'] == 'RULE_VIOLATION':
-            raise ValueError('Удаление за нарушение задаётся правилом во вкладке «Модерация»')
+            raise ValueError('Удаление за нарушение задаётся правилом в разделе «Сценарии» → «Модерация»')
         raise ValueError('Безопасные сообщения не являются примером удаления')
     if labels['action'] in ('BAN', 'DELETE_BAN'):
-        raise ValueError('Примеры банов добавляются в отдельной вкладке «Модерация»')
+        raise ValueError('Примеры банов добавляются в разделе «Сценарии» → «Модерация»')
     if redact(example.corrected_reply, 801) != example.corrected_reply:
         raise ValueError('Удалите личные данные и контакты из исправленного ответа')
     if len(example.corrected_reply.encode('utf-16-le')) // 2 > 800:

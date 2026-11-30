@@ -126,7 +126,7 @@ class MemoryTests(unittest.TestCase):
         self.assertEqual(result['method'], 'words')
         self.assertNotIn('PRIVATE SECRET', self.agent.memory_error)
         self.assertGreater(self.agent.memory_retry_at, datetime.utcnow())
-        page = self.client.get(f'/assistant/{self.agent.id}').get_data(as_text=True)
+        page = self.client.get(f'/assistant/{self.agent.id}?tab=diagnostics').get_data(as_text=True)
         self.assertIn('Используется поиск по словам', page)
 
     def test_malformed_vectors_fall_back_without_poisoning_cache(self):

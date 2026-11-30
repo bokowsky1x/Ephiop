@@ -10,7 +10,8 @@ from ai_engine import normalize_image, redact
 from ai_examples import (EXPECTED_VALUES, check_replay_limit, evaluate_replay, invalidate_decisions,
                          replay_snapshot, validate_approval)
 from ai_locales import LANGUAGE_LABELS
-from models import AIAgent, AIDecision, AIExample, AIMessage, AIReplayRun, db
+from models import AIAgent, AIDecision, AIExample, AIMessage, AIModerationRule, AIReplayRun, db
+from web.assistant_display import SCENARIO_EXAMPLES
 from web.routes.assistant import assistant_bp, fail
 
 
@@ -26,6 +27,15 @@ def language_context():
 def example_context(agent):
     examples = AIExample.query.filter_by(agent_id=agent.id).order_by(AIExample.id.desc()).limit(50).all()
     prefill = dict(title='', text='', reply_context='', expected={}, corrected_reply='')
+    scenario = SCENARIO_EXAMPLES.get(request.args.get('scenario'))
+    if scenario:
+        prefill.update(scenario)
+    rule_id = request.args.get('rule', type=int)
+    if rule_id:
+        rule = AIModerationRule.query.filter_by(id=rule_id, agent_id=agent.id).first()
+        if rule:
+            prefill.update(title=rule.title, text=rule.example, reply_context='',
+                           expected=dict(intent='COMMUNITY_RULE_VIOLATION', classification='RULE_VIOLATION', action=rule.action))
     source = None
     if request.args.get('correct', '').isdigit():
         source = AIDecision.query.filter_by(id=int(request.args['correct']), agent_id=agent.id).first()

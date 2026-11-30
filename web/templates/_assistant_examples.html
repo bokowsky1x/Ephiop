@@ -1,5 +1,5 @@
 <section class="border-bottom pb-4 mb-4">
-  <details {{ 'open' if correction_source or not examples else '' }}>
+  <details {{ 'open' if prefill.title or not examples else '' }}>
   <summary class="fs-6 fw-semibold">{{ 'Исправление решения #' ~ correction_source.message_id if correction_source else 'Новый тестовый пример' }}</summary>
   <form method="post" action="{{ url_for('assistant.add_example', agent_id=agent.id) }}" enctype="multipart/form-data" class="row g-3 mt-1" style="max-width:1000px">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -7,10 +7,11 @@
     {% if correction_source %}<input type="hidden" name="source_decision_id" value="{{ correction_source.id }}"><input type="hidden" name="source_created_at" value="{{ correction_source.created_at.isoformat() }}">{% endif %}
     <div class="col-12"><label class="form-label" for="example-title">Название</label><input id="example-title" name="title" class="form-control" maxlength="100" value="{{ prefill.title }}" required></div>
     <div class="col-md-6"><label class="form-label" for="example-text">Обезличенный текст / описание изображения</label><textarea id="example-text" name="text" class="form-control" rows="3" maxlength="2000">{{ prefill.text }}</textarea></div>
-    <div class="col-md-6"><label class="form-label" for="example-context">Сообщение, на которое ответили</label><textarea id="example-context" name="reply_context" class="form-control" rows="3" maxlength="1500">{{ prefill.reply_context }}</textarea></div>
+    <div class="col-md-6"><label class="form-label" for="example-context">Предыдущее сообщение или контекст переписки</label><textarea id="example-context" name="reply_context" class="form-control" rows="3" maxlength="1500">{{ prefill.reply_context }}</textarea></div>
     <div class="col-12"><label class="form-label" for="example-image">Обезличенное изображение (JPEG, PNG, WebP)</label><input id="example-image" name="image" class="form-control" type="file" accept="image/jpeg,image/png,image/webp"></div>
     {% for key, label in [('language','Ожидаемый язык'),('intent','Ожидаемая тема'),('classification','Ожидаемая категория'),('action','Ожидаемое действие'),('policy_state','Результат защитных проверок')] %}
-    <div class="col-md-4"><label class="form-label" for="expected-{{ key }}">{{ label }}</label><select id="expected-{{ key }}" name="expected_{{ key }}" class="form-select"><option value="">Не проверять</option>{% for value in expected_values[key] %}<option value="{{ value }}" {{ 'selected' if prefill.expected.get(key) == value else '' }}>{{ language_labels.get(value, value) if key == 'language' else value }}</option>{% endfor %}</select></div>
+    {% set labels = {'language': language_labels, 'intent': intent_labels, 'classification': classification_labels, 'action': action_labels, 'policy_state': state_labels} %}
+    <div class="col-md-4"><label class="form-label" for="expected-{{ key }}">{{ label }}</label><select id="expected-{{ key }}" name="expected_{{ key }}" class="form-select"><option value="">Не проверять</option>{% for value in expected_values[key] %}<option value="{{ value }}" {{ 'selected' if prefill.expected.get(key) == value else '' }}>{{ labels[key].get(value, value) }}</option>{% endfor %}</select></div>
     {% endfor %}
     <div class="col-12"><label class="form-label" for="example-corrected-reply">Исправленный ответ модератора</label><textarea id="example-corrected-reply" name="corrected_reply" class="form-control" rows="3" maxlength="800">{{ prefill.corrected_reply }}</textarea></div>
     <div class="col-12"><label class="form-label" for="example-guidance">Пояснение: почему и как поступать</label><textarea id="example-guidance" name="guidance" class="form-control" rows="3" maxlength="600"></textarea></div>
@@ -36,11 +37,11 @@
   {% if example.runs %}
   <details open><summary class="small fw-semibold">Прогоны: {{ example.runs|length }}</summary>
     {% for run in example.runs %}<div class="border-start ps-3 py-2 mt-2">
-      <div class="d-flex gap-2 flex-wrap align-items-center"><span class="badge bg-{{ 'success' if run.state == 'PASS' else 'danger' if run.state in ['FAIL','ERROR'] else 'secondary' }}">{{ run.state }}</span><span class="small text-break">{{ run.result }}</span></div>
+      <div class="d-flex gap-2 flex-wrap align-items-center"><span class="badge bg-{{ 'success' if run.state == 'PASS' else 'danger' if run.state in ['FAIL','ERROR'] else 'secondary' }}">{{ state_labels.get(run.state, run.state) }}</span><span class="small text-break">{{ run.result }}</span></div>
       <div class="small text-muted text-break mt-1">{{ run.created_at.strftime('%d.%m.%Y %H:%M:%S') }} UTC · {{ run.model }} · Настройки v{{ run.agent_revision }} · Источники v{{ run.knowledge_revision }} · Промт {{ run.prompt_version[:12] }}</div>
       {% if run.outcome %}
-      <div class="small text-break mt-2">{{ run.outcome.language }} · {{ run.outcome.intent }} · {{ run.outcome.classification }} · {{ run.outcome.action }} · {{ run.outcome.policy_state }} · {{ '%.2f'|format(run.outcome.confidence) }}</div>
-      <div class="small text-break mt-1">{{ run.outcome.policy_reason }} · Режим {{ run.outcome.mode }} · {{ 'Кандидат на автоматическое действие' if run.outcome.would_execute else 'Без автоматического действия' }}</div>
+      <div class="small text-break mt-2">{{ language_labels.get(run.outcome.language, run.outcome.language) }} · {{ intent_labels.get(run.outcome.intent, run.outcome.intent) }} · {{ classification_labels.get(run.outcome.classification, run.outcome.classification) }} · {{ action_labels.get(run.outcome.action, run.outcome.action) }} · {{ state_labels.get(run.outcome.policy_state, run.outcome.policy_state) }} · {{ '%.0f'|format(run.outcome.confidence * 100) }}%</div>
+      <div class="small text-break mt-1">{{ run.outcome.policy_reason }} · {{ mode_labels.get(run.outcome.mode, run.outcome.mode) }} · {{ 'Кандидат на автоматическое действие' if run.outcome.would_execute else 'Без автоматического действия' }}</div>
       {% if run.outcome.reply %}<p class="small text-break mt-2 mb-1" style="white-space:pre-wrap">{{ run.outcome.reply }}</p>{% endif %}
       {% for key, mismatch in run.outcome.mismatches.items() %}<div class="small text-danger text-break mt-1">{{ key }}: ожидалось {{ mismatch.expected }}, получено {{ mismatch.actual }}</div>{% endfor %}
       {% endif %}

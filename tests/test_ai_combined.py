@@ -83,7 +83,7 @@ class CombinedTests(unittest.TestCase):
         asyncio.run(self.assistant.execute(row.id, 'DELETE_BAN', row.created_at.isoformat()))
         self.assertEqual(self.telegram.operations, ['ban', 'delete'])
         page = self.client.get(f'/assistant/{self.agent.id}?tab=deleted').get_data(as_text=True)
-        self.assertIn('Удалено + бан', page)
+        self.assertIn('Удалено, автор заблокирован', page)
         self.assertIn('Бан: Подтверждено', page)
 
     def test_both_opt_in_permissions_and_exact_matching_rule_are_required(self):
@@ -146,8 +146,8 @@ class CombinedTests(unittest.TestCase):
             self.assertNotIn('SECRET', row.result)
             asyncio.run(self.assistant.execute(row.id, 'DELETE_BAN'))
         self.assertEqual(self.telegram.operations, ['ban', 'delete', 'ban', 'delete'])
-        page = self.client.get(f'/assistant/{self.agent.id}').get_data(as_text=True)
-        self.assertIn('Частично', page)
+        page = self.client.get(f'/assistant/{self.agent.id}?tab=journal').get_data(as_text=True)
+        self.assertIn('Выполнено частично', page)
         self.assertIn('Отказ Telegram', page)
 
     def test_stop_after_ban_cancels_deletion(self):

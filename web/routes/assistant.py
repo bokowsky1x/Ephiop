@@ -10,6 +10,7 @@ from ai_locales import LANGUAGE_LABELS, NOTICE_LANGUAGES, parse_glossary, valid_
 from ai_health import checks, telegram_checks
 from ai_knowledge import STATUSES, archive, import_site, ingest, source_url_allowed, telegram_source
 from models import Account, AIAgent, AIDecision, AIExample, AIReplayRun, AIModerationRule, AIFact, AIFactHistory, AIMessage, AIUserContext, db
+from web.assistant_display import ACTION_LABELS, CLASSIFICATION_LABELS, INTENT_LABELS, MODE_LABELS, STATE_LABELS
 from web.routes.profile import run
 
 assistant_bp = Blueprint('assistant', __name__)
@@ -44,9 +45,37 @@ def fail(exc):
 @assistant_bp.get('/')
 def index():
     agents = AIAgent.query.order_by(AIAgent.id).all()
-    return render_template('assistant_index.html', agents=agents, csrf_token=csrf(), modes=MODES,
+    return render_template('assistant_index.html', agents=agents, csrf_token=csrf(), modes=MODES, mode_labels=MODE_LABELS,
                            accounts=Account.query.filter_by(status='authorized').all(),
                            connected_ids=current_app.telegram_manager.connected_accounts if current_app.telegram_manager else [])
+
+
+def locale_fields(agent, data, language, mode, support_router):
+    locale = {}
+    for key, limit in (('language_profile', 20), ('custom_language', 80), ('language_instructions', 1500),
+                       ('glossary', 4000), ('support_contact', 200), ('support_text', 500), ('privacy_text', 300)):
+        default = getattr(agent, key, None)
+        if default is None:
+            default = 'ethiopia' if key == 'language_profile' else 'support@betjam.com' if key == 'support_contact' else ''
+        value = data.get(key, default).strip()
+        if len(value) > limit:
+            raise ValueError(f'{key}: максимум {limit} символов')
+        locale[key] = value
+    if locale['language_profile'] not in ('ethiopia', 'general'):
+        raise ValueError('Выберите языковой профиль')
+    if language == 'CUSTOM' and not locale['custom_language']:
+        raise ValueError('Укажите название другого языка')
+    parse_glossary(locale['glossary'])
+    if not valid_contact(locale['support_contact']):
+        raise ValueError('Контакт поддержки: email или адрес HTTPS')
+    if locale['language_profile'] == 'general' and (agent.language_profile or 'ethiopia') == 'ethiopia' and locale['support_contact'] == 'support@betjam.com':
+        locale['support_contact'] = ''
+    if len((locale['privacy_text'] + locale['support_text'] + locale['support_contact']).encode('utf-16-le')) // 2 > 750:
+        raise ValueError('Предупреждение, ответ поддержки и контакт: не больше 750 символов вместе')
+    if mode != 'OFF' and language not in NOTICE_LANGUAGES and (
+            not locale['privacy_text'] or (support_router and not locale['support_text'])):
+        raise ValueError('Для этого языка задайте проверенные тексты предупреждения и поддержки')
+    return locale
 
 
 def settings(agent):
@@ -72,30 +101,7 @@ def settings(agent):
     language = data.get('fallback_language', agent.fallback_language or 'AMHARIC')
     if language not in LANGUAGE_LABELS:
         raise ValueError('Выберите язык ответов без подписи')
-    locale = {}
-    for key, limit in (('language_profile', 20), ('custom_language', 80), ('language_instructions', 1500),
-                       ('glossary', 4000), ('support_contact', 200), ('support_text', 500), ('privacy_text', 300)):
-        default = getattr(agent, key, None)
-        if default is None:
-            default = 'ethiopia' if key == 'language_profile' else 'support@betjam.com' if key == 'support_contact' else ''
-        value = data.get(key, default).strip()
-        if len(value) > limit:
-            raise ValueError(f'{key}: максимум {limit} символов')
-        locale[key] = value
-    if locale['language_profile'] not in ('ethiopia', 'general'):
-        raise ValueError('Выберите языковой профиль')
-    if language == 'CUSTOM' and not locale['custom_language']:
-        raise ValueError('Укажите название другого языка')
-    parse_glossary(locale['glossary'])
-    if not valid_contact(locale['support_contact']):
-        raise ValueError('Контакт поддержки: email или адрес HTTPS')
-    if locale['language_profile'] == 'general' and (agent.language_profile or 'ethiopia') == 'ethiopia' and locale['support_contact'] == 'support@betjam.com':
-        locale['support_contact'] = ''
-    if len((locale['privacy_text'] + locale['support_text'] + locale['support_contact']).encode('utf-16-le')) // 2 > 750:
-        raise ValueError('Предупреждение, ответ поддержки и контакт: не больше 750 символов вместе')
-    if mode != 'OFF' and language not in NOTICE_LANGUAGES and (
-            not locale['privacy_text'] or (flags['support_router'] and not locale['support_text'])):
-        raise ValueError('Для этого языка задайте проверенные тексты предупреждения и поддержки')
+    locale = locale_fields(agent, data, language, mode, flags['support_router'])
     if mode == 'AUTO' and data.get('auto_confirm') != 'on':
         raise ValueError('Подтвердите автоматические действия для режима AUTO')
     if mode != 'OFF' and (not flags['consent'] or not current_app.config.get('OPENAI_API_KEY')):
@@ -162,13 +168,16 @@ def edit(agent_id):
             AIDecision.query.filter_by(agent_id=agent.id).filter(AIDecision.state.in_(('READY', 'REVIEW'))).update({'state': 'STALE'}, synchronize_session='fetch')
             db.session.commit()
             flash('Настройки сохранены', 'success')
-            return redirect(url_for('assistant.edit', agent_id=agent.id))
+            return redirect(url_for('assistant.edit', agent_id=agent.id, tab='settings'))
         except Exception as exc:
             fail(exc)
-    tab = request.args.get('tab', 'journal')
-    if tab not in ('journal', 'review', 'knowledge', 'deleted', 'scam', 'examples', 'training', 'moderation', 'queue'):
-        tab = 'journal'
+    tab = 'settings' if request.method == 'POST' else request.args.get('tab', 'review')
+    tab = 'scenarios' if tab == 'moderation' else tab
+    if tab not in ('journal', 'review', 'knowledge', 'deleted', 'scam', 'examples', 'training',
+                   'scenarios', 'queue', 'settings', 'diagnostics'):
+        tab = 'review'
     query = AIDecision.query.filter_by(agent_id=agent.id)
+    review_count = query.filter_by(state='REVIEW').count()
     if tab == 'review':
         query = query.filter_by(state='REVIEW')
     if tab == 'queue':
@@ -177,19 +186,58 @@ def edit(agent_id):
         query = query.filter(AIDecision.state.in_(('DELETED', 'DELETED_BANNED')))
     elif tab == 'scam':
         query = query.filter(AIDecision.intent.in_(('SCAM', 'FAKE_AGENT', 'FAKE_SUPPORT')))
-    stats = db.session.query(AIDecision.intent, db.func.count(AIDecision.id)).filter_by(agent_id=agent.id).group_by(AIDecision.intent).all()
+    activity_tabs = ('journal', 'queue', 'deleted', 'scam')
+    decisions = query.order_by(AIDecision.id.desc()).limit(100).all() if tab in (*activity_tabs, 'review') else []
+    review_messages = {}
+    if tab == 'review' and decisions:
+        messages = AIMessage.query.filter_by(agent_id=agent.id).filter(
+            AIMessage.message_id.in_([decision.message_id for decision in decisions])).all()
+        review_messages = {(message.message_id, message.fingerprint): message.text for message in messages}
+    stats = (db.session.query(AIDecision.intent, db.func.count(AIDecision.id))
+             .filter_by(agent_id=agent.id).group_by(AIDecision.intent).all()) if tab == 'journal' else []
     from web.routes.assistant_examples import example_context
     from web.routes.assistant_training import training_context
     return render_template('assistant_edit.html', agent=agent, modes=MODES, csrf_token=csrf(), tab=tab,
+        mode_labels=MODE_LABELS, action_labels=ACTION_LABELS, classification_labels=CLASSIFICATION_LABELS,
+        intent_labels=INTENT_LABELS, state_labels=STATE_LABELS,
         **(example_context(agent) if tab == 'examples' else {}),
-        **(training_context(agent, tab) if tab in ('training', 'moderation') else {}),
+        **(training_context(agent, tab) if tab == 'training' else {}),
+        moderation_rules=(AIModerationRule.query.filter_by(agent_id=agent.id)
+                          .order_by(AIModerationRule.id.desc()).all()) if tab == 'scenarios' else [],
         training_count=AIDecision.query.filter_by(agent_id=agent.id, training_needed=True, training_status='OPEN').filter(
             ~AIDecision.state.in_(('QUEUED', 'ANALYZING', 'RUNNING', 'SENT', 'DELETED', 'BANNED', 'DELETED_BANNED', 'PARTIAL', 'UNCERTAIN'))).count(),
-        accounts=Account.query.filter_by(status='authorized').all(),
-        decisions=query.order_by(AIDecision.id.desc()).limit(100).all(),
-        facts=AIFact.query.filter_by(agent_id=agent.id).order_by(AIFact.id.desc()).limit(100).all(),
+        accounts=Account.query.filter_by(status='authorized').all() if tab == 'settings' else [],
+        decisions=decisions, review_count=review_count, review_messages=review_messages,
+        facts=AIFact.query.filter_by(agent_id=agent.id).order_by(AIFact.id.desc()).limit(100).all() if tab == 'knowledge' else [],
         stats=stats, connected=bool(current_app.telegram_manager and agent.account_id in current_app.telegram_manager.connected_accounts),
-        health=checks(current_app, agent, session.get('assistant_checks', {}).get(str(agent.id))))
+        health=checks(current_app, agent, session.get('assistant_checks', {}).get(str(agent.id))) if tab == 'diagnostics' else None)
+
+
+@assistant_bp.post('/<int:agent_id>/support')
+def save_support(agent_id):
+    agent = AIAgent.query.get_or_404(agent_id)
+    try:
+        if (request.form.get('agent_created_at') != agent.created_at.isoformat()
+                or request.form.get('agent_revision') != str(agent.revision)):
+            raise ValueError('Настройки изменились. Обновите страницу')
+        if AIDecision.query.filter_by(agent_id=agent.id, state='RUNNING').first():
+            raise ValueError('Дождитесь завершения текущего действия')
+        enabled = request.form.get('support_router') == 'on'
+        fields = ('support_contact', 'support_text', 'privacy_text')
+        form = {key: request.form[key] for key in fields if key in request.form}
+        locale = locale_fields(agent, form, agent.fallback_language, agent.mode, enabled)
+        updates = {key: locale[key] for key in fields} | {'support_router': enabled}
+        if any(getattr(agent, key) != value for key, value in updates.items()):
+            for key, value in updates.items():
+                setattr(agent, key, value)
+            agent.revision += 1
+            AIDecision.query.filter_by(agent_id=agent.id).filter(AIDecision.state.in_(('READY', 'REVIEW'))).update(
+                {'state': 'STALE', 'result': 'Настройки поддержки изменились. Нужен новый анализ'}, synchronize_session='fetch')
+            db.session.commit()
+        flash('Настройки поддержки сохранены', 'success')
+    except Exception as exc:
+        fail(exc)
+    return redirect(url_for('assistant.edit', agent_id=agent_id, tab='scenarios', _anchor='support'))
 
 
 @assistant_bp.post('/<int:agent_id>/stop')
@@ -224,7 +272,7 @@ def check(agent_id):
         saved.pop(str(agent_id), None)
         session['assistant_checks'] = saved
         fail(exc)
-    return redirect(url_for('assistant.edit', agent_id=agent_id))
+    return redirect(url_for('assistant.edit', agent_id=agent_id, tab='diagnostics'))
 
 
 def delete_assignment(agent_id, created_at=None):

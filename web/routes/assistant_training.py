@@ -19,8 +19,7 @@ def training_context(agent, tab):
         members=[decision_stamp(row) for row in group])) for group in groups if len(group) > 1}
     return dict(training_queue=pending, training_groups=groups, training_group_tokens=tokens,
                 training_messages={row.message_id: row.text for row in messages},
-                trained_examples=AIExample.query.filter_by(agent_id=agent.id, kind='training').order_by(AIExample.id.desc()).limit(50).all(),
-                moderation_rules=AIModerationRule.query.filter_by(agent_id=agent.id).order_by(AIModerationRule.id.desc()).all())
+                trained_examples=AIExample.query.filter_by(agent_id=agent.id, kind='training').order_by(AIExample.id.desc()).limit(50).all())
 
 
 def group_signer():
@@ -121,7 +120,7 @@ def teach(agent_id, decision_id):
             invalidate_decisions(agent)
             db.session.add(artifact)
         db.session.commit()
-        flash(('Правило сохранено во вкладке «Модерация». Разрешения удаления и бана не изменялись. '
+        flash(('Правило сохранено в разделе «Сценарии». Разрешения удаления и бана не изменялись. '
                if is_rule else 'Пояснение сохранено для этого чата. ') +
               f'Обработано вопросов: {len(selected)}. Никаких действий в Telegram не выполнялось.'
               if artifact else f'Пропущено вопросов: {len(selected)}', 'success')
@@ -161,4 +160,4 @@ def save_rule(agent_id, rule_id=None):
         flash('Правила обновлены. Разрешения удаления и бана не изменялись.', 'success')
     except Exception as exc:
         fail(exc)
-    return redirect(url_for('assistant.edit', agent_id=agent_id, tab='moderation'))
+    return redirect(url_for('assistant.edit', agent_id=agent_id, tab='scenarios', _anchor='moderation-title'))
