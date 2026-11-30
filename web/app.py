@@ -34,6 +34,9 @@ def create_app(telegram_manager=None):
                 db.session.execute(text(f'ALTER TABLE ai_agents ADD COLUMN {name} BOOLEAN NOT NULL DEFAULT 1'))
         for name, definition in {
             'semantic_memory': 'BOOLEAN NOT NULL DEFAULT 0',
+            'dialogue_enabled': 'BOOLEAN NOT NULL DEFAULT 0',
+            'dialogue_alias': "VARCHAR(40) NOT NULL DEFAULT ''",
+            'dialogue_persona': "TEXT NOT NULL DEFAULT ''",
             'memory_error': "TEXT NOT NULL DEFAULT ''", 'memory_retry_at': 'DATETIME',
             'allow_ban': 'BOOLEAN NOT NULL DEFAULT 0',
             'ban_confidence': 'FLOAT NOT NULL DEFAULT 0.98',
@@ -54,6 +57,7 @@ def create_app(telegram_manager=None):
             'analysis_attempts': 'INTEGER NOT NULL DEFAULT 0',
             'next_analysis_at': 'DATETIME', 'analysis_started_at': 'DATETIME',
             'has_reply': 'BOOLEAN NOT NULL DEFAULT 1',
+            'addressed_to_agent': 'BOOLEAN NOT NULL DEFAULT 0',
             'embedding': 'JSON', 'embedding_hash': "VARCHAR(64) DEFAULT ''",
             'memory_method': "VARCHAR(20) NOT NULL DEFAULT 'words'",
             'memory_example_ids': "JSON NOT NULL DEFAULT '[]'",
@@ -70,6 +74,7 @@ def create_app(telegram_manager=None):
         recover_analysis()
         example_columns = {column['name'] for column in inspect(db.engine).get_columns('ai_examples')}
         for name, definition in {'guidance': "TEXT NOT NULL DEFAULT ''", 'kind': "VARCHAR(20) NOT NULL DEFAULT 'test'",
+                                 'addressed_to_agent': 'BOOLEAN NOT NULL DEFAULT 0',
                                  'embedding': 'JSON', 'embedding_hash': "VARCHAR(64) DEFAULT ''"}.items():
             if name not in example_columns:
                 db.session.execute(text(f'ALTER TABLE ai_examples ADD COLUMN {name} {definition}'))

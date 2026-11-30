@@ -4,7 +4,7 @@
 {% block head %}<link rel="stylesheet" href="{{ url_for('static', filename='css/assistant.css') }}">{% endblock %}
 {% block content %}
 {% set work_tabs = ('review', 'training', 'journal', 'queue', 'deleted', 'scam') %}
-{% set settings_tabs = ('settings', 'scenarios', 'moderation', 'knowledge', 'advanced', 'diagnostics') %}
+{% set settings_tabs = ('settings', 'dialogue', 'scenarios', 'moderation', 'knowledge', 'advanced', 'diagnostics') %}
 <div class="d-flex flex-wrap align-items-center gap-2 mb-3">
   <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('assistant.index') }}"><i class="bi bi-arrow-left me-1"></i>Все агенты</a>
   <span class="badge bg-{{ 'secondary' if agent.mode == 'OFF' else 'warning text-dark' if agent.mode == 'AUTO' else 'primary' }}">{{ mode_labels[agent.mode] }}</span>
@@ -38,7 +38,7 @@
 {% elif tab in settings_tabs %}
 <div class="agent-settings-grid">
   <nav class="agent-links agent-settings-menu" aria-label="Разделы настроек">
-    {% for key, label, icon in [('settings','Подключение','plug'), ('scenarios','Поддержка','chat-dots'), ('moderation','Модерация','shield-check'), ('knowledge','Источники','book'), ('advanced','Дополнительно','toggles'), ('diagnostics','Диагностика','activity')] %}
+    {% for key, label, icon in [('settings','Подключение','plug'), ('dialogue','Диалоги','chat-dots'), ('scenarios','Поддержка','headset'), ('moderation','Модерация','shield-check'), ('knowledge','Источники','book'), ('advanced','Дополнительно','toggles'), ('diagnostics','Диагностика','activity')] %}
     <a class="{{ 'active' if tab == key }}" href="{{ url_for('assistant.edit', agent_id=agent.id, tab=key) }}"{% if tab == key %} aria-current="page"{% endif %}><i class="bi bi-{{ icon }} me-1"></i>{{ label }}</a>
     {% endfor %}
   </nav>
@@ -51,7 +51,10 @@
       <h2 class="fs-5 mb-3">Источники</h2>
       {% include '_assistant_sources.html' %}
     {% else %}
-      <h2 class="fs-5 mb-3">{{ {'settings':'Подключение и режим', 'moderation':'Модерация', 'advanced':'Язык, память и ограничения'}[tab] }}</h2>
+      <div class="d-flex gap-2 flex-wrap align-items-center justify-content-between mb-3">
+        <h2 class="fs-5 mb-0">{{ {'settings':'Подключение и режим', 'dialogue':'Диалоги', 'moderation':'Модерация', 'advanced':'Язык, память и ограничения'}[tab] }}</h2>
+        {% if tab == 'dialogue' %}<a class="btn btn-sm btn-outline-primary" href="{{ url_for('assistant.edit', agent_id=agent.id, tab='examples', scenario='dialogue') }}"><i class="bi bi-play me-1"></i>Тест диалога</a>{% endif %}
+      </div>
       {% if tab == 'moderation' %}
       <details class="mb-4 border-bottom pb-3" {{ 'open' if request.method == 'POST' }}>
         <summary class="fw-semibold">Разрешения и категории автоудаления</summary>

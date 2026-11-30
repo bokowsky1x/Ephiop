@@ -4,6 +4,7 @@ import json
 import re
 from types import SimpleNamespace
 
+from ai_dialogue import dialogue_payload
 from ai_engine import (ACTIONS, CLASSIFICATIONS, INTENTS, LANGUAGES, AnalysisError,
                        analysis_resources, analyze, encoded_image, failure_message, redact)
 from ai_knowledge import verified_facts
@@ -76,7 +77,8 @@ def replay_snapshot(app, agent, example):
     from ai_memory import memory_snapshot
     instructions, slang = analysis_resources(agent.language_profile)
     locale = locale_payload(agent)
-    version = hashlib.sha256(json.dumps(dict(instructions=instructions, slang=slang, locale=locale),
+    dialogue = dialogue_payload(agent, example.addressed_to_agent)
+    version = hashlib.sha256(json.dumps(dict(instructions=instructions, slang=slang, locale=locale, dialogue=dialogue),
                                        sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     agent_values = {column.name: getattr(agent, column.name) for column in AIAgent.__table__.columns}
     facts = verified_facts(agent)
@@ -87,7 +89,8 @@ def replay_snapshot(app, agent, example):
                    preferred_language=agent.fallback_language, has_user_language_hint=hint,
                    permissions=dict(allow_delete=agent.allow_delete, allow_ban=agent.allow_ban, support_router=agent.support_router),
                    recent_messages=[], user_history=[], verified_facts=facts, now=datetime.utcnow().isoformat(),
-                   **locale, moderation_rules=rules, approved_examples=approved_examples(agent.id, exclude_id=example.id, message=example.text))
+                   **locale, **dialogue, moderation_rules=rules,
+                   approved_examples=approved_examples(agent.id, exclude_id=example.id, message=example.text))
     return dict(agent=agent_values, payload=payload, facts=facts, rules=rules, expected=dict(example.expected),
                 image=example.image, hint=hint, version=version,
                 memory_rows=memory_snapshot(agent.id, exclude_id=example.id), exclude_id=example.id)
@@ -113,7 +116,8 @@ async def evaluate_replay(app, run_id, created_at, snapshot):
         if not current or not current.consent or current.created_at != agent.created_at or current.revision != agent.revision:
             raise AnalysisError('Настройки или разрешение передачи данных изменились. Тест отменён')
         result = await analyze(app, {**snapshot['payload'], 'approved_examples': selected['examples']}, image)
-        decision = SimpleNamespace(**result, has_image=bool(image))
+        decision = SimpleNamespace(**result, has_image=bool(image),
+                                   addressed_to_agent=snapshot['payload']['addressed_to_agent'])
         if decision.language in ('UNKNOWN', 'MIXED') or (image and not snapshot['hint']):
             decision.language = agent.fallback_language
         policy_state, reason = policy(agent, decision, snapshot['facts'], snapshot['rules'])

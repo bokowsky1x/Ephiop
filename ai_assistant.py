@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 from telethon import errors
 
+from ai_dialogue import DIALOGUE_PAUSE_SECONDS, SOCIAL_INTENTS, dialogue_history, dialogue_payload, is_addressed, is_social_dialogue
 from ai_engine import AnalysisError, analyze, failure_message, fingerprint, image_content, redact
 from ai_knowledge import ingest, telegram_source, verified_facts, archive
 from ai_locales import LANGUAGE_LABELS, NOTICE_LANGUAGES, custom_notice, has_language_hint, locale_payload
@@ -149,8 +150,8 @@ def policy(agent, decision, facts, rules=None):
             decision.reply = privacy_warning(decision.language, agent=agent)
             if not decision.reply:
                 return 'REVIEW', 'Нет проверенного предупреждения на этом языке'
-        elif decision.intent in {'GREETING', 'CASUAL_CHAT', 'FOOTBALL_DISCUSSION'}:
-            if not agent.community_replies:
+        elif decision.intent in SOCIAL_INTENTS:
+            if not agent.community_replies and not is_social_dialogue(agent, decision):
                 return 'IGNORED', 'Ответы на беседу отключены'
         else:
             return 'REVIEW', 'Категория требует проверки'
@@ -340,6 +341,9 @@ class AIAssistant:
                 decision.state, decision.result = 'STALE', 'Настройки изменились. Анализ отменён'
                 db.session.commit()
                 return
+            addressed = is_addressed(agent, message, text, reply)
+            dialogue = dialogue_payload(agent, addressed,
+                                        dialogue_history(agent.id, user_id, message.id) if addressed else ())
             facts = verified_facts(agent)
             memory = AIUserContext.query.filter_by(agent_id=agent.id, user_id=user_id).first()
             known_languages = set(LANGUAGE_LABELS)
@@ -348,7 +352,7 @@ class AIAssistant:
             if has_image and not language_hint:
                 preferred_language = agent.fallback_language
             history = AIMessage.query.filter_by(agent_id=agent.id).filter(AIMessage.message_id != message.id).order_by(AIMessage.created_at.desc()).limit(20).all()
-            user_history = AIMessage.query.filter_by(agent_id=agent.id, user_id=user_id).filter(AIMessage.message_id != message.id).order_by(AIMessage.created_at.desc()).limit(5).all()
+            user_history = AIMessage.query.filter_by(agent_id=agent.id, user_id=user_id, is_ai=False).filter(AIMessage.message_id != message.id).order_by(AIMessage.created_at.desc()).limit(5).all()
             stage = 'Поиск пояснений'
             from ai_memory import select_memory
             selected = await select_memory(self.manager.app, agent, text, decision=decision)
@@ -360,10 +364,11 @@ class AIAssistant:
                 db.session.commit()
                 return
             decision.memory_method, decision.memory_example_ids = selected['method'], selected['ids']
+            decision.addressed_to_agent = addressed
             stage = 'Анализ OpenAI'
             result = await asyncio.wait_for(analyze(self.manager.app, dict(message=text, reply_to=reply,
                 preferred_language=preferred_language, has_user_language_hint=language_hint,
-                **locale_payload(agent), approved_examples=selected['examples'],
+                **locale_payload(agent), **dialogue, approved_examples=selected['examples'],
                 moderation_rules=moderation_rules(agent.id),
                 permissions=dict(allow_delete=agent.allow_delete, allow_ban=agent.allow_ban, support_router=agent.support_router),
                 recent_messages=[dict(text=row.text, is_ai=row.is_ai) for row in reversed(history)],
@@ -435,8 +440,12 @@ class AIAssistant:
         now = datetime.utcnow()
         if decision.intent == 'GREETING' and memory.greeted:
             return 'Приветствие уже отправлено'
-        if agent.last_reply_at and (now - agent.last_reply_at).total_seconds() < agent.chat_cooldown:
+        direct = is_social_dialogue(agent, decision)
+        chat_pause = DIALOGUE_PAUSE_SECONDS if direct else agent.chat_cooldown
+        if agent.last_reply_at and (now - agent.last_reply_at).total_seconds() < chat_pause:
             return 'Пауза между ответами в чате'
+        if direct:
+            return None
         if memory.last_reply_at and (now - memory.last_reply_at).total_seconds() < agent.user_cooldown:
             return 'Пауза между ответами пользователю'
         last = AIDecision.query.filter_by(agent_id=agent.id, intent=decision.intent).filter(
@@ -592,7 +601,7 @@ class AIAssistant:
                 memory.language, memory.last_intent = decision.language, decision.intent
                 if decision.intent == 'GREETING':
                     memory.greeted = True
-                db.session.add(AIMessage(agent_id=agent.id, message_id=sent.id, user_id='', text=redact(reply),
+                db.session.add(AIMessage(agent_id=agent.id, message_id=sent.id, user_id=decision.user_id, text=redact(reply),
                                          fingerprint=fingerprint(sent), is_ai=True))
             decision.completed_at = datetime.utcnow()
             db.session.commit()

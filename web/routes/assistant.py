@@ -19,9 +19,10 @@ FLAGS = ('consent', 'community_replies', 'support_router', 'information', 'visio
 DELETE_FLAGS = ('delete_personal_data', 'delete_payment_data', 'delete_identity_documents')
 SETTING_FIELDS = {
     'settings': ('name', 'mode', 'account_id', 'chat_id', 'channel_id', 'consent', 'vision'),
+    'dialogue': ('dialogue_enabled', 'dialogue_alias', 'dialogue_persona', 'community_replies'),
     'moderation': ('allow_delete', 'allow_ban', 'scam_detection', *DELETE_FLAGS),
     'advanced': ('fallback_language', 'language_profile', 'custom_language', 'language_instructions', 'glossary',
-                 'community_replies', 'information', 'semantic_memory', 'reply_confidence', 'moderation_confidence',
+                 'information', 'semantic_memory', 'reply_confidence', 'moderation_confidence',
                  'vision_confidence', 'ban_confidence', 'chat_cooldown', 'user_cooldown', 'intent_cooldown', 'fact_max_age_hours'),
 }
 REVIEW_ACTIONS = {
@@ -108,6 +109,13 @@ def settings(agent, data):
             raise ValueError('Укажите отдельный официальный канал с ID -100…')
     flags = {flag: data.get(flag) == 'on' for flag in FLAGS}
     flags.update({flag: data.get(flag) == 'on' for flag in DELETE_FLAGS})
+    dialogue_enabled = data.get('dialogue_enabled', 'on' if agent.dialogue_enabled else '') == 'on'
+    alias = ' '.join(data.get('dialogue_alias', agent.dialogue_alias or '').split())
+    persona = data.get('dialogue_persona', agent.dialogue_persona or '').strip()
+    if alias and (len(alias) > 40 or not alias.replace('-', '').replace(' ', '').isalnum()):
+        raise ValueError('Имя для обращения: до 40 символов, только буквы, цифры, пробелы и дефисы')
+    if len(persona) > 600:
+        raise ValueError('Характер агента: не больше 600 символов')
     language = data.get('fallback_language', agent.fallback_language or 'AMHARIC')
     if language not in LANGUAGE_LABELS:
         raise ValueError('Выберите язык ответов без подписи')
@@ -143,6 +151,7 @@ def settings(agent, data):
         agent.knowledge_revision += 1
     agent.name, agent.mode, agent.chat_id, agent.channel_id, agent.account_id = name, mode, chat_id, channel_id, account.id
     agent.fallback_language = language
+    agent.dialogue_enabled, agent.dialogue_alias, agent.dialogue_persona = dialogue_enabled, alias, persona
     for key, value in locale.items():
         setattr(agent, key, value)
     for key, value in {**flags, **numbers, 'fact_max_age_hours': age}.items():
@@ -161,7 +170,7 @@ def section_settings(agent, section):
     for fields in SETTING_FIELDS.values():
         for key in fields:
             value = getattr(agent, key)
-            if key in FLAGS or key in DELETE_FLAGS:
+            if key in FLAGS or key in DELETE_FLAGS or key == 'dialogue_enabled':
                 data[key] = form.get(key) if key in section_fields else ('on' if value else '')
             elif key in section_fields:
                 data[key] = form.get(key, str(value) if value is not None else '')
@@ -227,7 +236,7 @@ def edit(agent_id):
         except Exception as exc:
             fail(exc)
     if tab not in ('journal', 'review', 'knowledge', 'deleted', 'scam', 'examples', 'training',
-                   'scenarios', 'moderation', 'queue', 'settings', 'diagnostics', 'advanced'):
+                   'scenarios', 'moderation', 'queue', 'settings', 'diagnostics', 'advanced', 'dialogue'):
         tab = 'review'
     query = AIDecision.query.filter_by(agent_id=agent.id)
     review_count = query.filter_by(state='REVIEW').count()

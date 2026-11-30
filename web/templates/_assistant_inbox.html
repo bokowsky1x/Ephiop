@@ -14,7 +14,7 @@
       <li>
         <a class="agent-case {{ 'active' if item.id == selected_case.id }}" href="{{ url_for('assistant.edit', agent_id=agent.id, tab='review', category=review_category, page=review_page.page, case=item.id, _anchor='case-detail') }}"{% if item.id == selected_case.id %} aria-current="page"{% endif %}>
           <span class="fw-semibold text-break">{{ intent_labels.get(item.intent, item.intent) }}</span>
-          <span class="small text-secondary">{{ action_labels.get(item.action, item.action) }}{% if item.has_image %} <i class="bi bi-image" aria-label="С изображением" role="img"></i>{% endif %}</span>
+          <span class="small text-secondary">{{ action_labels.get(item.action, item.action) }}{% if item.addressed_to_agent %} · Диалог{% endif %}{% if item.has_image %} <i class="bi bi-image" aria-label="С изображением" role="img"></i>{% endif %}</span>
           <span class="small text-secondary">#{{ item.message_id }} · {{ item.created_at.strftime('%d.%m %H:%M') }} UTC</span>
         </a>
       </li>

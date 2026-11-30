@@ -46,6 +46,13 @@ INTENT_LABELS = {
 }
 
 SCENARIO_EXAMPLES = {
+    'dialogue': dict(
+        title='Продолжение диалога',
+        text='А что ещё умеешь, кроме шуток про батарейки?',
+        reply_context='Я ассистент этого чата. Шучу только после подзарядки.',
+        addressed_to_agent=True,
+        expected={'intent': 'CASUAL_CHAT', 'action': 'REPLY', 'policy_state': 'READY'},
+    ),
     'deposit': dict(
         title='Депозит не поступил',
         text='Вот подтверждение оплаты. Деньги с кошелька списались.',

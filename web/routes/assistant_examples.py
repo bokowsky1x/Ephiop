@@ -26,7 +26,7 @@ def language_context():
 
 def example_context(agent):
     examples = AIExample.query.filter_by(agent_id=agent.id).order_by(AIExample.id.desc()).limit(50).all()
-    prefill = dict(title='', text='', reply_context='', expected={}, corrected_reply='')
+    prefill = dict(title='', text='', reply_context='', expected={}, corrected_reply='', addressed_to_agent=False)
     scenario = SCENARIO_EXAMPLES.get(request.args.get('scenario'))
     if scenario:
         prefill.update(scenario)
@@ -34,7 +34,7 @@ def example_context(agent):
     if rule_id:
         rule = AIModerationRule.query.filter_by(id=rule_id, agent_id=agent.id).first()
         if rule:
-            prefill.update(title=rule.title, text=rule.example, reply_context='',
+            prefill.update(title=rule.title, text=rule.example, reply_context='', addressed_to_agent=False,
                            expected=dict(intent='COMMUNITY_RULE_VIOLATION', classification='RULE_VIOLATION', action=rule.action))
     source = None
     if request.args.get('correct', '').isdigit():
@@ -43,6 +43,7 @@ def example_context(agent):
             record = AIMessage.query.filter_by(agent_id=agent.id, message_id=source.message_id).first()
             prefill.update(title=f'Исправление #{source.message_id}',
                            text=record.text if record and record.text != '[PRIVATE MESSAGE]' else '',
+                           addressed_to_agent=source.addressed_to_agent,
                            expected={key: getattr(source, key) for key in ('language', 'intent', 'classification', 'action')},
                            corrected_reply=redact(source.reply, 800))
     tokens = {row.id: signer().dumps([row.id, row.created_at.isoformat(), secrets.token_hex(16)]) for row in examples}
@@ -108,7 +109,8 @@ def add_example(agent_id):
             if not source or source.created_at.isoformat() != request.form.get('source_created_at'):
                 raise ValueError('Исходное решение изменилось. Обновите страницу')
             source_id = source.id
-        example = AIExample(agent_id=agent_id, image=image, expected=expected, source_decision_id=source_id, **values)
+        example = AIExample(agent_id=agent_id, image=image, expected=expected, source_decision_id=source_id,
+                            addressed_to_agent=request.form.get('addressed_to_agent') == 'on', **values)
         if request.form.get('approved') == 'on':
             validate_approval(example)
             example.approved = True
