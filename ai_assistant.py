@@ -8,8 +8,10 @@ from types import SimpleNamespace
 
 from telethon import errors
 
-from ai_dialogue import DIALOGUE_PAUSE_SECONDS, SOCIAL_INTENTS, dialogue_history, dialogue_payload, is_addressed, is_social_dialogue
+from ai_dialogue import (DIALOGUE_PAUSE_SECONDS, SOCIAL_INTENTS, current_username, dialogue_history,
+                         dialogue_payload, is_addressed, is_social_dialogue)
 from ai_engine import AnalysisError, analyze, failure_message, fingerprint, image_content, redact
+from ai_images import generate_picture, image_notice, image_prompt, reserve_image
 from ai_knowledge import ingest, telegram_source, verified_facts, archive
 from ai_locales import LANGUAGE_LABELS, NOTICE_LANGUAGES, custom_notice, has_language_hint, locale_payload
 from ai_moderation import matched_rules, moderation_rules
@@ -161,6 +163,7 @@ def policy(agent, decision, facts, rules=None):
 class AIAssistant:
     def __init__(self, manager):
         self.manager = manager
+        self.image_tasks = set()
         self.locks = defaultdict(asyncio.Lock)
         self.analysis_times = defaultdict(deque)
 
@@ -341,7 +344,10 @@ class AIAssistant:
                 decision.state, decision.result = 'STALE', 'Настройки изменились. Анализ отменён'
                 db.session.commit()
                 return
-            addressed = is_addressed(agent, message, text, reply)
+            username = await current_username(client, text) if agent.dialogue_enabled else ''
+            addressed = is_addressed(agent, message, text, reply, username)
+            image_requested = bool(addressed and agent.mode == 'AUTO' and agent.image_generation_enabled and not has_image and
+                                   image_prompt(text, agent.dialogue_alias, username))
             dialogue = dialogue_payload(agent, addressed,
                                         dialogue_history(agent.id, user_id, message.id) if addressed else ())
             facts = verified_facts(agent)
@@ -364,11 +370,11 @@ class AIAssistant:
                 db.session.commit()
                 return
             decision.memory_method, decision.memory_example_ids = selected['method'], selected['ids']
-            decision.addressed_to_agent = addressed
             stage = 'Анализ OpenAI'
             result = await asyncio.wait_for(analyze(self.manager.app, dict(message=text, reply_to=reply,
                 preferred_language=preferred_language, has_user_language_hint=language_hint,
-                **locale_payload(agent), **dialogue, approved_examples=selected['examples'],
+                **locale_payload(agent), **dialogue, image_requested=image_requested,
+                approved_examples=selected['examples'],
                 moderation_rules=moderation_rules(agent.id),
                 permissions=dict(allow_delete=agent.allow_delete, allow_ban=agent.allow_ban, support_router=agent.support_router),
                 recent_messages=[dict(text=row.text, is_ai=row.is_ai) for row in reversed(history)],
@@ -377,6 +383,7 @@ class AIAssistant:
             db.session.expire_all()
             if decision.state != 'ANALYZING' or decision.analysis_started_at != started:
                 return
+            decision.addressed_to_agent = addressed
             for key, value in result.items():
                 setattr(decision, key, value)
             if decision.language in ('UNKNOWN', 'MIXED') or (has_image and not language_hint):
@@ -515,6 +522,13 @@ class AIAssistant:
             decision.state, decision.result = 'STALE', 'Сообщение изменено или удалено'
             db.session.commit()
             return decision.state
+        prompt = None
+        if (not manual and agent.image_generation_enabled and not decision.has_image
+                and is_social_dialogue(agent, decision) and decision.intent == 'CASUAL_CHAT'
+                and str(getattr(current, 'sender_id', '') or '') == decision.user_id
+                and decision.user_id.isascii() and decision.user_id.isdecimal() and int(decision.user_id) > 0):
+            text = getattr(current, 'raw_text', None) or getattr(current, 'text', '')
+            prompt = image_prompt(text, agent.dialogue_alias, await current_username(client, text))
         if candidate in ('DELETE', 'DELETE_BAN'):
             permissions = await asyncio.wait_for(client.get_permissions(int(agent.chat_id), 'me'), 10)
             if not permissions or not permissions.delete_messages:
@@ -557,7 +571,24 @@ class AIAssistant:
         if not claimed:
             db.session.rollback()
             raise AnalysisError('Решение отменено или настройки изменились')
+        image_log = ''
+        if prompt:
+            busy = bool(self.image_tasks)
+            if busy or not reserve_image(decision.user_id):
+                decision.reply = image_notice(decision.language, busy)
+                image_log = ('Генерация занята; лимит участника не списан' if busy
+                             else 'Лимит: одна попытка генерации за 24 часа')
+                prompt = None
+        if prompt:
+            decision.reply = ''
+            decision.result = 'Генерируется изображение'
+            decision.model = self.manager.app.config['OPENAI_IMAGE_MODEL']
         db.session.commit()
+        if prompt:
+            task = asyncio.create_task(self._finish_image(decision_id, decision.created_at, client, prompt))
+            self.image_tasks.add(task)
+            task.add_done_callback(self.image_tasks.discard)
+            return 'RUNNING'
         try:
             if candidate == 'DELETE_BAN':
                 return await self._delete_and_ban(client, agent, decision, max_age)
@@ -596,7 +627,7 @@ class AIAssistant:
                     reply += '\n' + '\n'.join(dict.fromkeys(url for value in decision.fact_ids for url in urls[value]))
                 sent = await asyncio.wait_for(client.send_message(int(agent.chat_id), reply, reply_to=decision.message_id,
                                                                 parse_mode=None, link_preview=False), 20)
-                decision.state, decision.result = 'SENT', 'Ответ отправлен'
+                decision.state, decision.result = 'SENT', image_log or 'Ответ отправлен'
                 agent.last_reply_at = memory.last_reply_at = datetime.utcnow()
                 memory.language, memory.last_intent = decision.language, decision.intent
                 if decision.intent == 'GREETING':
@@ -623,6 +654,50 @@ class AIAssistant:
             agent.last_error = decision.result
             db.session.commit()
         return decision.state
+
+    async def _finish_image(self, decision_id, created_at, client, prompt):
+        with self.manager.app.app_context():
+            decision = db.session.get(AIDecision, decision_id)
+            if not decision or decision.created_at != created_at or decision.state != 'RUNNING':
+                return
+            agent = decision.agent
+            upload_started = False
+            try:
+                if not self._image_ready(agent, decision, client):
+                    decision.state, decision.result = 'STALE', 'Генерация отменена: настройки изменились'
+                    return
+                chat_id, message_id = int(agent.chat_id), decision.message_id
+                db.session.commit()
+                picture = await generate_picture(self.manager.app, prompt)
+                current = await asyncio.wait_for(client.get_messages(chat_id, ids=message_id), 10)
+                db.session.expire_all()
+                if (not current or fingerprint(current) != decision.fingerprint or getattr(current, 'out', False)
+                        or str(getattr(current, 'sender_id', '') or '') != decision.user_id
+                        or not self._image_ready(agent, decision, client)):
+                    decision.state, decision.result = 'STALE', 'Отправка отменена: сообщение или настройки изменились'
+                    return
+                upload_started = True
+                await asyncio.wait_for(client.send_file(chat_id, picture, reply_to=message_id), 30)
+                decision.state, decision.result = 'SENT', 'Изображение сгенерировано и отправлено'
+                agent.last_reply_at = datetime.utcnow()
+            except asyncio.CancelledError:
+                decision.state = 'UNCERTAIN' if upload_started else 'ERROR'
+                decision.result = 'Генерация или отправка прервана; автоматического повтора нет'
+                raise
+            except Exception as exc:
+                logger.warning('AI image failure: error_type=%s', type(exc).__name__)
+                decision.state = 'UNCERTAIN' if upload_started else 'ERROR'
+                decision.result = 'Отправка изображения не подтверждена' if upload_started else 'Не удалось создать изображение'
+                agent.last_error = decision.result
+            finally:
+                decision.completed_at = datetime.utcnow()
+                db.session.commit()
+
+    def _image_ready(self, agent, decision, client):
+        return (decision.state == 'RUNNING' and agent.mode == 'AUTO' and agent.dialogue_enabled
+                and agent.image_generation_enabled and agent.revision == decision.agent_revision
+                and self.account_ready(agent) and self.manager.clients.get(agent.account_id) is client
+                and datetime.utcnow() - decision.created_at <= MAX_AGE)
 
     async def _delete_and_ban(self, client, agent, decision, max_age):
         decision_id = decision.id

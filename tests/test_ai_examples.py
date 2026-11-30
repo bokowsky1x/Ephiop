@@ -176,6 +176,21 @@ class ExampleTests(unittest.TestCase):
         self.assertFalse(replay.outcome['would_execute'])
         self.assertEqual(len(replay.prompt_version), 64)
 
+    def test_replay_of_dialogue_uses_saved_character_without_telegram(self):
+        self.agent.dialogue_enabled = True
+        self.agent.dialogue_persona = 'Дружелюбный робот'
+        self.agent.community_replies = False
+        db.session.commit()
+        self.add(text='А что ещё умеешь?', reply_context='Шучу после подзарядки.',
+                 addressed_to_agent='on', expected_intent='CASUAL_CHAT', expected_policy_state='READY')
+        example = AIExample.query.one()
+        _, fake = self.run_case(example, helpers.decision_result(language='RUSSIAN', intent='CASUAL_CHAT',
+                                                                  reply='Проверяю, чтобы шутки не перегревались.'))
+        self.assertEqual(AIReplayRun.query.one().state, 'PASS')
+        self.assertTrue(fake.call_args.args[3]['addressed_to_agent'])
+        self.assertEqual(fake.call_args.args[3]['dialogue_persona'], 'Дружелюбный робот')
+        self.assertEqual(self.telegram.sent, [])
+
     def test_replay_requires_api_confirmation_consent_and_key(self):
         self.add()
         example = AIExample.query.one()
@@ -344,8 +359,11 @@ class ExampleTests(unittest.TestCase):
                     knowledge_revision=0, prompt_version='old', model='test'))
                 db.session.commit()
                 for column in ('language_profile', 'custom_language', 'language_instructions', 'glossary',
-                               'support_contact', 'support_text', 'privacy_text'):
+                               'support_contact', 'support_text', 'privacy_text', 'dialogue_enabled',
+                               'dialogue_alias', 'dialogue_persona'):
                     db.session.execute(text(f'ALTER TABLE ai_agents DROP COLUMN {column}'))
+                for table in ('ai_decisions', 'ai_examples'):
+                    db.session.execute(text(f'ALTER TABLE {table} DROP COLUMN addressed_to_agent'))
                 db.session.commit()
                 db.session.remove()
                 db.engine.dispose()
@@ -356,8 +374,10 @@ class ExampleTests(unittest.TestCase):
                     self.assertEqual(agent.language_profile, 'ethiopia')
                     self.assertEqual(agent.support_contact, 'support@betjam.com')
                     self.assertFalse(agent.allow_delete)
+                    self.assertFalse(agent.dialogue_enabled)
                     self.assertEqual(AIReplayRun.query.one().state, 'ERROR')
                     self.assertFalse(AIExample.query.one().running)
+                    self.assertFalse(AIExample.query.one().addressed_to_agent)
                     db.session.remove()
                     db.engine.dispose()
 

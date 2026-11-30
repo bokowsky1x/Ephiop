@@ -461,6 +461,59 @@ class AssistantTests(unittest.TestCase):
         self.assertEqual(self.latest().state, 'IGNORED')
         self.assertEqual(len(self.telegram.sent), 1)
 
+    def test_dialogue_uses_direct_triggers_and_remembers_own_exchange(self):
+        self.setup_agent(mode='AUTO', community_replies=False, dialogue_enabled=True,
+                         dialogue_alias='Бендер', dialogue_persona='Добрый ретро-робот')
+        response = decision_result(intent='CASUAL_CHAT', reply='У меня всегда полный заряд.')
+        _, ambient = self.handle(self.event(message(1, 'Бендер классный'), user_id=33), response)
+        self.assertFalse(ambient.call_args.args[1]['addressed_to_agent'])
+        self.assertEqual(self.latest().state, 'IGNORED')
+        _, first = self.handle(self.event(message(2, 'бендер, как сам?')), response)
+        self.assertEqual(self.latest().state, 'SENT')
+        self.assertTrue(first.call_args.args[1]['addressed_to_agent'])
+        self.assertEqual(first.call_args.args[1]['dialogue_persona'], 'Добрый ретро-робот')
+
+        # The ordinary 45/120/300-second limits would suppress this follow-up.
+        self.agent.last_reply_at = datetime.utcnow() - timedelta(seconds=6)
+        db.session.commit()
+        follow_up = self.event(message(1003, 'А как его пополняешь?', reply_to_msg_id=1001))
+        follow_up.get_reply_message.return_value = message(1001, self.telegram.sent[0][1], out=True)
+        _, second = self.handle(follow_up, response)
+        self.assertTrue(second.call_args.args[1]['addressed_to_agent'])
+        self.assertEqual(second.call_args.args[1]['dialogue_history'], [
+            {'role': 'user', 'text': 'бендер, как сам?'},
+            {'role': 'assistant', 'text': 'У меня всегда полный заряд.'},
+        ])
+        self.assertEqual(self.latest().state, 'SENT')
+        self.assertEqual(self.telegram.sent[-1][2]['reply_to'], 1003)
+        self.handle(self.event(message(1004, 'И надолго?', mentioned=True)), response)
+        self.assertEqual(self.latest().state, 'IGNORED')
+        self.assertEqual(len(self.telegram.sent), 2)
+
+    def test_addressed_deposit_problem_still_uses_verified_support_reply(self):
+        self.setup_agent(mode='AUTO', dialogue_enabled=True, dialogue_persona='Болтливый робот')
+        _, ai = self.handle(self.event(message(1, 'Депозит не пришёл', mentioned=True)),
+                            decision_result(intent='DEPOSIT_PROBLEM', reply='The deposit is approved.'))
+        self.assertTrue(ai.call_args.args[1]['addressed_to_agent'])
+        self.assertIn('support@betjam.com', self.telegram.sent[0][1])
+        self.assertNotIn('approved', self.telegram.sent[0][1])
+
+    def test_dialogue_settings_are_separate_and_saved(self):
+        self.setup_agent(vision=True, allow_ban=True)
+        path = f'/assistant/{self.agent.id}'
+        page = self.client.get(path, query_string={'tab': 'dialogue'}).get_data(as_text=True)
+        self.assertIn('Характер', page)
+        self.assertIn('scenario=dialogue', page)
+        fields = dict(csrf_token=self.csrf, section='dialogue', agent_created_at=self.agent_created_at,
+                      agent_revision=str(self.agent.revision), dialogue_enabled='on',
+                      dialogue_alias='  Бендер  ', dialogue_persona='Спокойный и остроумный')
+        self.assertIn('tab=dialogue', self.client.post(path, data=fields).location)
+        db.session.expire_all()
+        self.assertTrue(self.agent.dialogue_enabled and self.agent.vision and self.agent.allow_ban)
+        self.assertEqual(self.agent.dialogue_alias, 'Бендер')
+        self.assertEqual(self.agent.dialogue_persona, 'Спокойный и остроумный')
+        self.assertFalse(self.agent.community_replies)
+
     def test_support_never_invents_transaction_status(self):
         self.setup_agent(mode='AUTO')
         self.handle(result=decision_result(intent='DEPOSIT_PROBLEM', reply='Your money will arrive tomorrow.'))
