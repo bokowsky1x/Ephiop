@@ -19,7 +19,7 @@ FLAGS = ('consent', 'community_replies', 'support_router', 'information', 'visio
 DELETE_FLAGS = ('delete_personal_data', 'delete_payment_data', 'delete_identity_documents')
 SETTING_FIELDS = {
     'settings': ('name', 'mode', 'account_id', 'chat_id', 'channel_id', 'consent', 'vision'),
-    'dialogue': ('dialogue_enabled', 'dialogue_alias', 'dialogue_persona', 'community_replies'),
+    'dialogue': ('dialogue_enabled', 'dialogue_alias', 'dialogue_persona', 'community_replies', 'image_generation_enabled'),
     'moderation': ('allow_delete', 'allow_ban', 'scam_detection', *DELETE_FLAGS),
     'advanced': ('fallback_language', 'language_profile', 'custom_language', 'language_instructions', 'glossary',
                  'information', 'semantic_memory', 'reply_confidence', 'moderation_confidence',
@@ -110,6 +110,7 @@ def settings(agent, data):
     flags = {flag: data.get(flag) == 'on' for flag in FLAGS}
     flags.update({flag: data.get(flag) == 'on' for flag in DELETE_FLAGS})
     dialogue_enabled = data.get('dialogue_enabled', 'on' if agent.dialogue_enabled else '') == 'on'
+    image_generation = data.get('image_generation_enabled', 'on' if agent.image_generation_enabled else '') == 'on'
     alias = ' '.join(data.get('dialogue_alias', agent.dialogue_alias or '').split())
     persona = data.get('dialogue_persona', agent.dialogue_persona or '').strip()
     if alias and (len(alias) > 40 or not alias.replace('-', '').replace(' ', '').isalnum()):
@@ -152,6 +153,7 @@ def settings(agent, data):
     agent.name, agent.mode, agent.chat_id, agent.channel_id, agent.account_id = name, mode, chat_id, channel_id, account.id
     agent.fallback_language = language
     agent.dialogue_enabled, agent.dialogue_alias, agent.dialogue_persona = dialogue_enabled, alias, persona
+    agent.image_generation_enabled = image_generation
     for key, value in locale.items():
         setattr(agent, key, value)
     for key, value in {**flags, **numbers, 'fact_max_age_hours': age}.items():
@@ -170,7 +172,7 @@ def section_settings(agent, section):
     for fields in SETTING_FIELDS.values():
         for key in fields:
             value = getattr(agent, key)
-            if key in FLAGS or key in DELETE_FLAGS or key == 'dialogue_enabled':
+            if key in FLAGS or key in DELETE_FLAGS or key in ('dialogue_enabled', 'image_generation_enabled'):
                 data[key] = form.get(key) if key in section_fields else ('on' if value else '')
             elif key in section_fields:
                 data[key] = form.get(key, str(value) if value is not None else '')

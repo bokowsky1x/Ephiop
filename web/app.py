@@ -11,6 +11,7 @@ def create_app(telegram_manager=None):
     app.config['MAX_CONTENT_LENGTH'] = 64 * 1024 * 1024
     app.config['OPENAI_API_KEY'] = Config.OPENAI_API_KEY
     app.config['OPENAI_MODEL'] = Config.OPENAI_MODEL
+    app.config['OPENAI_IMAGE_MODEL'] = Config.OPENAI_IMAGE_MODEL
 
     db.init_app(app)
 
@@ -35,6 +36,7 @@ def create_app(telegram_manager=None):
         for name, definition in {
             'semantic_memory': 'BOOLEAN NOT NULL DEFAULT 0',
             'dialogue_enabled': 'BOOLEAN NOT NULL DEFAULT 0',
+            'image_generation_enabled': 'BOOLEAN NOT NULL DEFAULT 0',
             'dialogue_alias': "VARCHAR(40) NOT NULL DEFAULT ''",
             'dialogue_persona': "TEXT NOT NULL DEFAULT ''",
             'memory_error': "TEXT NOT NULL DEFAULT ''", 'memory_retry_at': 'DATETIME',

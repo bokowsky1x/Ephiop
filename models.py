@@ -271,6 +271,7 @@ class AIAgent(db.Model):
     memory_retry_at = db.Column(db.DateTime)
     community_replies = db.Column(db.Boolean, default=False, nullable=False)
     dialogue_enabled = db.Column(db.Boolean, default=False, nullable=False)
+    image_generation_enabled = db.Column(db.Boolean, default=False, nullable=False)
     dialogue_alias = db.Column(db.String(40), default='', nullable=False)
     dialogue_persona = db.Column(db.Text, default='', nullable=False)
     support_router = db.Column(db.Boolean, default=True, nullable=False)
@@ -317,6 +318,12 @@ class AIMessage(db.Model):
     fingerprint = db.Column(db.String(64), nullable=False)
     is_ai = db.Column(db.Boolean, default=False)
     created_at = db.Column(db.DateTime, default=datetime.utcnow, index=True)
+
+
+class AIImageQuota(db.Model):
+    __tablename__ = 'ai_image_quotas'
+    user_id = db.Column(db.String(50), primary_key=True)
+    requested_at = db.Column(db.DateTime, nullable=False, index=True)
 
 
 class AIUserContext(db.Model):
