@@ -277,7 +277,9 @@ class AssistantTests(unittest.TestCase):
         self.assertFalse(self.agent.delete_payment_data)
         self.assertTrue(self.agent.delete_personal_data)
         page = self.client.get(f'/assistant/{self.agent.id}?tab=settings').get_data(as_text=True)
-        self.assertIn('Категории автоудаления', page)
+        self.assertNotIn('Категории автоудаления', page)
+        moderation = self.client.get(f'/assistant/{self.agent.id}?tab=moderation').get_data(as_text=True)
+        self.assertIn('Категории автоудаления', moderation)
         self.assertIn('Удалить назначение ассистента', page)
         self.assertNotIn('test-only-no-network', page)
 
@@ -300,10 +302,12 @@ class AssistantTests(unittest.TestCase):
         self.assertIn('&lt;script&gt;demo&lt;/script&gt;', review)
         self.assertNotIn('Проверить Telegram', review)
         self.assertIn('Проверить Telegram', self.client.get(path, query_string={'tab': 'diagnostics'}).get_data(as_text=True))
-        for tab in ('scenarios', 'moderation'):
-            scenarios = self.client.get(path, query_string={'tab': tab}).get_data(as_text=True)
-            self.assertIn('Контакт и шаблоны поддержки', scenarios)
-            self.assertIn('Новое правило с примером', scenarios)
+        scenarios = self.client.get(path, query_string={'tab': 'scenarios'}).get_data(as_text=True)
+        moderation = self.client.get(path, query_string={'tab': 'moderation'}).get_data(as_text=True)
+        self.assertIn('Контакт и шаблоны поддержки', scenarios)
+        self.assertNotIn('Новое правило с примером', scenarios)
+        self.assertIn('Новое правило с примером', moderation)
+        self.assertNotIn('Контакт и шаблоны поддержки', moderation)
         sandbox = self.client.get(path, query_string={'tab': 'examples', 'scenario': 'deposit'}).get_data(as_text=True)
         self.assertIn('Вчера пополнил баланс', sandbox)
         self.assertIn('value="DEPOSIT_PROBLEM" selected', sandbox)
@@ -311,6 +315,53 @@ class AssistantTests(unittest.TestCase):
         self.assertIn(rule.example, rule_sandbox)
         self.assertIn('value="DELETE_BAN" selected', rule_sandbox)
         self.assertEqual(self.telegram.sent, [])
+
+    def test_review_filters_and_displays_only_selected_snapshot(self):
+        self.setup_agent(mode='ASSIST')
+        agent_id = self.agent.id
+        path = f'/assistant/{agent_id}'
+        rows = []
+        for index, (intent, action, text) in enumerate((
+                ('DEPOSIT_PROBLEM', 'REPLY', 'Deposit snapshot'),
+                ('COMMUNITY_RULE_VIOLATION', 'DELETE_BAN', 'Moderation snapshot'),
+                ('PAYMENT_DATA', 'WARN', '[PRIVATE MESSAGE]')), 1):
+            digest = str(index)
+            rows.append(AIDecision(agent_id=agent_id, message_id=index, fingerprint=digest,
+                                   agent_revision=0, knowledge_revision=0, state='REVIEW',
+                                   intent=intent, action=action))
+            db.session.add(AIMessage(agent_id=agent_id, message_id=index, fingerprint=digest, text=text))
+        db.session.add_all(rows)
+        db.session.commit()
+        reply = self.client.get(path, query_string={'category': 'replies', 'case': rows[0].id}).get_data(as_text=True)
+        self.assertIn('Deposit snapshot', reply)
+        self.assertNotIn('Moderation snapshot', reply)
+        moderation = self.client.get(path, query_string={'category': 'moderation', 'case': rows[0].id}).get_data(as_text=True)
+        self.assertIn('Moderation snapshot', moderation)
+        self.assertNotIn('Deposit snapshot', moderation)
+        review = self.client.get(path).get_data(as_text=True)
+        self.assertIn('Текст скрыт для защиты личных данных', review)
+        self.assertNotIn('[PRIVATE MESSAGE]', review)
+
+    def test_partial_settings_preserve_other_sections_and_require_auto_confirmation(self):
+        self.setup_agent(mode='AUTO', vision=True, allow_ban=True, support_router=True,
+                         support_contact='support@example.org')
+        path = f'/assistant/{self.agent.id}'
+        revision = self.agent.revision
+        fields = dict(csrf_token=self.csrf, section='advanced', agent_created_at=self.agent_created_at,
+                      agent_revision=str(revision), reply_confidence='0.82', mode='OFF', support_router='')
+        self.assertEqual(self.client.post(path, data=fields).status_code, 200)
+        db.session.expire_all()
+        self.assertEqual(self.agent.revision, revision)
+        saved = self.client.post(path, data={**fields, 'auto_confirm': 'on'})
+        self.assertIn('tab=advanced', saved.location)
+        db.session.expire_all()
+        self.assertEqual(self.agent.reply_confidence, 0.82)
+        self.assertEqual(self.agent.mode, 'AUTO')
+        self.assertEqual(self.agent.support_contact, 'support@example.org')
+        self.assertTrue(self.agent.vision and self.agent.allow_ban and self.agent.support_router)
+        self.assertEqual(self.client.post(path, data={**fields, 'auto_confirm': 'on'}).status_code, 200)
+        db.session.expire_all()
+        self.assertEqual(self.agent.revision, revision + 1)
 
     def test_support_form_validates_revision_and_preserves_other_settings(self):
         self.setup_agent(vision=True, allow_ban=True)

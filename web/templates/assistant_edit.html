@@ -1,66 +1,77 @@
 {% extends 'base.html' %}
 {% block title %}{{ agent.name }} - AI-ассистент{% endblock %}
-{% block page_title %}<span class="text-break">AI-ассистент: {{ agent.name }}</span>{% endblock %}
+{% block page_title %}{{ agent.name }}{% endblock %}
+{% block head %}<link rel="stylesheet" href="{{ url_for('static', filename='css/assistant.css') }}">{% endblock %}
 {% block content %}
-<div class="d-flex gap-2 align-items-center flex-wrap mb-4">
-  <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('assistant.index') }}"><i class="bi bi-arrow-left me-1"></i>Ассистенты</a>
+{% set work_tabs = ('review', 'training', 'journal', 'queue', 'deleted', 'scam') %}
+{% set settings_tabs = ('settings', 'scenarios', 'moderation', 'knowledge', 'advanced', 'diagnostics') %}
+<div class="d-flex flex-wrap align-items-center gap-2 mb-3">
+  <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('assistant.index') }}"><i class="bi bi-arrow-left me-1"></i>Все агенты</a>
   <span class="badge bg-{{ 'secondary' if agent.mode == 'OFF' else 'warning text-dark' if agent.mode == 'AUTO' else 'primary' }}">{{ mode_labels[agent.mode] }}</span>
-  <span class="small {{ 'text-success' if connected else 'text-muted' }}"><i class="bi bi-{{ 'check-circle' if connected else 'cloud-slash' }} me-1"></i>{{ 'Telegram подключён' if connected else 'Telegram не подключён' }}</span>
-  <div class="d-flex gap-2 flex-wrap ms-md-auto">
-    <a class="btn btn-sm {{ 'btn-secondary' if tab == 'diagnostics' else 'btn-outline-secondary' }}" href="{{ url_for('assistant.edit', agent_id=agent.id, tab='diagnostics') }}" title="Диагностика" {{ 'aria-current=page' if tab == 'diagnostics' }}><i class="bi bi-activity me-1"></i>Диагностика</a>
-    <a class="btn btn-sm {{ 'btn-secondary' if tab == 'settings' else 'btn-outline-secondary' }}" href="{{ url_for('assistant.edit', agent_id=agent.id, tab='settings') }}" {{ 'aria-current=page' if tab == 'settings' }}><i class="bi bi-gear me-1"></i>Настройки</a>
-    {% if agent.mode != 'OFF' %}<form method="post" action="{{ url_for('assistant.stop', agent_id=agent.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="btn btn-sm btn-outline-danger" type="submit"><i class="bi bi-stop-circle me-1"></i>Выключить</button></form>{% endif %}
-  </div>
-</div>
-
-{% set nav = [
-  ('review', 'На проверке', 'inbox', ('review',), review_count),
-  ('scenarios', 'Сценарии', 'signpost-split', ('scenarios', 'knowledge'), 0),
-  ('examples', 'Тесты', 'clipboard-check', ('examples', 'training'), training_count),
-  ('journal', 'Журнал', 'clock-history', ('journal', 'queue', 'deleted', 'scam'), 0)
-] %}
-<nav class="nav nav-tabs flex-wrap mb-4" aria-label="Рабочее пространство ассистента">
-  {% for key, label, icon, tabs, count in nav %}
-  <a class="nav-link {{ 'active' if tab in tabs }}" href="{{ url_for('assistant.edit', agent_id=agent.id, tab=key) }}" {{ 'aria-current=page' if tab in tabs }}><i class="bi bi-{{ icon }} me-1"></i>{{ label }}{% if count %} <span class="badge bg-secondary">{{ count }}</span>{% endif %}</a>
-  {% endfor %}
-</nav>
-{% if tab in ('scenarios', 'knowledge') %}
-  {% set sections = [('scenarios','Поддержка и модерация'), ('knowledge','Источники')] %}
-{% elif tab in ('examples', 'training') %}
-  {% set sections = [('examples','Тесты и исправления'), ('training','Тренировка')] %}
-{% elif tab in ('journal', 'queue', 'deleted', 'scam') %}
-  {% set sections = [('journal','Все решения'), ('queue','Очередь анализа'), ('deleted','Удаления'), ('scam','Мошенничество')] %}
-{% endif %}
-{% if sections %}
-<nav class="d-flex gap-2 flex-wrap mb-4" aria-label="Подразделы">
-  {% for key, label in sections %}
-    <a class="btn btn-sm {{ 'btn-primary' if tab == key else 'btn-outline-secondary' }}" href="{{ url_for('assistant.edit', agent_id=agent.id, tab=key) }}" {{ 'aria-current=page' if tab == key }}>{{ label }}{% if key == 'training' and training_count %} <span class="badge bg-light text-dark">{{ training_count }}</span>{% endif %}</a>
-  {% endfor %}
-</nav>
-{% endif %}
-
-{% if tab == 'diagnostics' %}
-<section class="border-bottom pb-4 mb-4" aria-labelledby="health-title">
-  <div class="d-flex gap-3 align-items-center justify-content-between flex-wrap mb-3">
-    <h2 id="health-title" class="fs-6 fw-semibold mb-0">Диагностика <span class="badge bg-{{ 'danger' if health.status == 'error' else 'warning text-dark' }}">{{ 'Есть ошибки' if health.status == 'error' else 'Есть ограничения / непроверенные условия' }}</span></h2>
-    <form method="post" action="{{ url_for('assistant.check', agent_id=agent.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button type="submit" class="btn btn-outline-primary"><i class="bi bi-arrow-clockwise me-1"></i>Проверить Telegram</button></form>
-  </div>
-  <dl class="row g-2 small mb-3">
-    {% for row in health.rows %}<dt class="col-md-3">{{ row.title }}</dt><dd class="col-md-9 mb-0 text-break"><span class="badge bg-{{ 'success' if row.state == 'ok' else 'danger' if row.state == 'error' else 'warning text-dark' }} me-2">{{ 'OK' if row.state == 'ok' else 'Ошибка' if row.state == 'error' else 'Внимание' }}</span>{{ row.detail }}</dd>{% endfor %}
-  </dl>
-  <div class="small text-muted text-break">Модель: {{ config.OPENAI_MODEL }} · Последний успешный анализ: {{ agent.last_analysis_at.strftime('%d.%m.%Y %H:%M:%S') ~ ' UTC' if agent.last_analysis_at else 'ещё не было' }}{% if health.checked_at %} · Права проверены: {{ health.checked_at[:19].replace('T',' ') }} UTC{% endif %}</div>
-  {% if health.latest %}<div class="small mt-2 text-break">Последняя обработка: #{{ health.latest.message_id }} · {{ health.latest.created_at.strftime('%d.%m.%Y %H:%M:%S') }} UTC · {{ health.latest.state }} · {{ health.latest.result }}</div>{% endif %}
-</section>
-{% elif tab == 'settings' %}
-<section aria-labelledby="agent-settings-title">
-  <h2 class="fs-5 mb-3" id="agent-settings-title">Настройки агента</h2>
-  <form method="post" action="{{ url_for('assistant.edit', agent_id=agent.id) }}" style="max-width:1000px">
-    {% include '_assistant_settings.html' %}
-    <button class="btn btn-primary mt-4" type="submit"><i class="bi bi-check2 me-1"></i>Сохранить</button>
+  <a class="small {{ 'text-success' if connected else 'text-secondary' }}" href="{{ url_for('assistant.edit', agent_id=agent.id, tab='diagnostics') }}"><i class="bi bi-{{ 'check-circle' if connected else 'cloud-slash' }} me-1"></i>{{ 'Telegram подключён' if connected else 'Telegram не подключён' }}</a>
+  {% if agent.mode != 'OFF' %}
+  <form class="ms-md-auto" method="post" action="{{ url_for('assistant.stop', agent_id=agent.id) }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button class="btn btn-sm btn-outline-danger" type="submit"><i class="bi bi-stop-circle me-1"></i>Выключить</button>
   </form>
-</section>
-<details class="border-top pt-3 mt-4">
-  <summary class="text-danger fw-semibold">Удалить назначение ассистента</summary>
+  {% endif %}
+</div>
+<nav class="nav nav-tabs flex-wrap mb-3" aria-label="AI-ассистент">
+  {% for key, label, icon, pages in [('review','Работа','inbox',work_tabs), ('settings','Настройки','sliders',settings_tabs), ('examples','Тесты','clipboard-check',('examples',))] %}
+  <a class="nav-link {{ 'active' if tab in pages }}" href="{{ url_for('assistant.edit', agent_id=agent.id, tab=key) }}"{% if tab in pages %} aria-current="page"{% endif %}><i class="bi bi-{{ icon }} me-1"></i>{{ label }}</a>
+  {% endfor %}
+</nav>
+
+{% if tab in work_tabs %}
+<nav class="agent-links mb-3" aria-label="Работа с обращениями">
+  {% for key, label, pages, count in [('review','На проверке',('review',),review_count), ('training','Тренировка',('training',),training_count), ('journal','Журнал',('journal','queue','deleted','scam'),0)] %}
+  <a class="{{ 'active' if tab in pages }}" href="{{ url_for('assistant.edit', agent_id=agent.id, tab=key) }}"{% if tab in pages %} aria-current="page"{% endif %}>{{ label }}{% if count %} <span class="badge bg-secondary">{{ count }}</span>{% endif %}</a>
+  {% endfor %}
+</nav>
+{% if tab == 'review' %}
+  {% include '_assistant_inbox.html' %}
+{% elif tab == 'training' %}
+  {% include '_assistant_training.html' %}
+{% else %}
+  {% include '_assistant_activity.html' %}
+{% endif %}
+{% elif tab in settings_tabs %}
+<div class="agent-settings-grid">
+  <nav class="agent-links agent-settings-menu" aria-label="Разделы настроек">
+    {% for key, label, icon in [('settings','Подключение','plug'), ('scenarios','Поддержка','chat-dots'), ('moderation','Модерация','shield-check'), ('knowledge','Источники','book'), ('advanced','Дополнительно','toggles'), ('diagnostics','Диагностика','activity')] %}
+    <a class="{{ 'active' if tab == key }}" href="{{ url_for('assistant.edit', agent_id=agent.id, tab=key) }}"{% if tab == key %} aria-current="page"{% endif %}><i class="bi bi-{{ icon }} me-1"></i>{{ label }}</a>
+    {% endfor %}
+  </nav>
+  <div class="agent-settings-content">
+    {% if tab == 'diagnostics' %}
+      {% include '_assistant_diagnostics.html' %}
+    {% elif tab == 'scenarios' %}
+      {% include '_assistant_scenarios.html' %}
+    {% elif tab == 'knowledge' %}
+      <h2 class="fs-5 mb-3">Источники</h2>
+      {% include '_assistant_sources.html' %}
+    {% else %}
+      <h2 class="fs-5 mb-3">{{ {'settings':'Подключение и режим', 'moderation':'Модерация', 'advanced':'Язык, память и ограничения'}[tab] }}</h2>
+      {% if tab == 'moderation' %}
+      <details class="mb-4 border-bottom pb-3" {{ 'open' if request.method == 'POST' }}>
+        <summary class="fw-semibold">Разрешения и категории автоудаления</summary>
+        <div class="mt-3">
+      {% endif %}
+      <form method="post" action="{{ url_for('assistant.edit', agent_id=agent.id) }}" class="mb-3">
+        {% include '_assistant_settings.html' %}
+        <button class="btn btn-primary mt-4" type="submit"><i class="bi bi-check2 me-1"></i>Сохранить</button>
+      </form>
+      {% if tab == 'moderation' %}
+        </div>
+      </details>
+      <div class="d-flex gap-2 flex-wrap align-items-center justify-content-between mb-3" id="moderation-title">
+        <h3 class="fs-6 mb-0">Правила сообщества</h3>
+        <a class="btn btn-sm btn-outline-primary" href="{{ url_for('assistant.edit', agent_id=agent.id, tab='examples', scenario='spam') }}"><i class="bi bi-play me-1"></i>Тест на спам</a>
+      </div>
+      {% include '_assistant_moderation.html' %}
+      {% elif tab == 'settings' %}
+      <details class="border-top pt-3 mt-4">
+<summary class="text-danger fw-semibold">Удалить назначение ассистента</summary>
   <form method="post" action="{{ url_for('assistant.delete', agent_id=agent.id) }}" class="mt-3">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <input type="hidden" name="agent_created_at" value="{{ agent.created_at.isoformat() }}">
@@ -70,103 +81,12 @@
     <button type="submit" class="btn btn-outline-danger" {{ 'disabled' if agent.mode != 'OFF' else '' }}><i class="bi bi-trash me-1"></i>Удалить назначение</button>
   </form>
 </details>
-{% elif tab == 'scenarios' %}
-  {% include '_assistant_scenarios.html' %}
-{% elif tab == 'training' %}
-  {% include '_assistant_training.html' %}
-{% elif tab == 'examples' %}
-  {% include '_assistant_examples.html' %}
-{% elif tab == 'knowledge' %}
-<div class="d-flex gap-3 align-items-center flex-wrap border-bottom pb-4 mb-4">
-  <form method="post" action="{{ url_for('assistant.channel', agent_id=agent.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="btn btn-outline-primary" type="submit"><i class="bi bi-arrow-clockwise me-1"></i>Последние 3 поста канала</button></form>
-  {% if agent.language_profile == 'ethiopia' %}<form method="post" action="{{ url_for('assistant.site', agent_id=agent.id) }}" class="d-flex gap-2 flex-wrap"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input class="form-control" type="url" name="url" value="https://betjam.com/aa/" aria-label="Официальная страница" style="width:300px;max-width:100%" required><button class="btn btn-outline-primary" type="submit"><i class="bi bi-download me-1"></i>Прочитать страницу</button></form>{% endif %}
+      {% endif %}
+    {% endif %}
+  </div>
 </div>
-{% for fact in facts %}
-<section class="border-bottom pb-4 mb-4">
-  <div class="d-flex gap-2 align-items-center flex-wrap mb-2"><h2 class="fs-6 fw-semibold mb-0 text-break">{{ fact.title }}</h2><span class="badge bg-secondary">{{ fact.status }}</span><span class="badge bg-{{ 'danger' if fact.deleted else 'success' if fact.approved else 'warning text-dark' }}">{{ 'Источник удалён' if fact.deleted else 'Подтверждено' if fact.approved else 'На проверке' }}</span></div>
-  <p class="small text-muted">#{{ fact.id }}{% if fact.verified_at %} · Проверено {{ fact.verified_at.strftime('%d.%m.%Y %H:%M') }} UTC{% endif %}</p>
-  {% if fact.related_id %}<p class="small text-muted">Завершение записи #{{ fact.related_id }}</p>{% endif %}
-  <p class="text-break" style="white-space:pre-wrap">{{ fact.summary }}</p>
-  <a href="{{ fact.source_url }}" target="_blank" rel="noopener noreferrer" class="small text-break">{{ fact.source_url }}</a>
-  {% if not fact.deleted %}
-  <details class="mt-3"><summary>Проверить и изменить запись</summary>
-    <form method="post" action="{{ url_for('assistant.verify_fact', fact_id=fact.id) }}" class="row g-3 mt-1">
-      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-      <div class="col-md-6"><label class="form-label" for="title-{{ fact.id }}">Название</label><input id="title-{{ fact.id }}" name="title" class="form-control" value="{{ fact.title }}" maxlength="200" required></div>
-      <div class="col-md-3"><label class="form-label" for="status-{{ fact.id }}">Статус</label><select id="status-{{ fact.id }}" name="status" class="form-select">{% for status in ['UPCOMING','ACTIVE','FINISHED','EXPIRED','UNKNOWN'] %}<option {{ 'selected' if fact.status == status else '' }}>{{ status }}</option>{% endfor %}</select></div>
-      <div class="col-md-3"><label class="form-label" for="code-{{ fact.id }}">Код из источника</label><input id="code-{{ fact.id }}" name="code" class="form-control" maxlength="100" value="{{ fact.code }}"></div>
-      <div class="col-12"><label class="form-label" for="summary-{{ fact.id }}">Справочный текст</label><textarea id="summary-{{ fact.id }}" class="form-control" name="summary" rows="3" maxlength="1500" required>{{ fact.summary }}</textarea></div>
-      <div class="col-md-6"><label class="form-label" for="end-{{ fact.id }}">Окончание, UTC (необязательно)</label><input id="end-{{ fact.id }}" class="form-control" type="datetime-local" name="end_at" value="{{ fact.end_at.strftime('%Y-%m-%dT%H:%M') if fact.end_at else '' }}"></div>
-      <div class="col-md-6"><label class="form-label" for="related-{{ fact.id }}">Окончание другой записи</label><select id="related-{{ fact.id }}" class="form-select" name="related_id"><option value="">Без привязки</option>{% for parent in facts if parent.id != fact.id and not parent.related_id and not parent.deleted %}<option value="{{ parent.id }}" {{ 'selected' if fact.related_id == parent.id else '' }}>#{{ parent.id }} {{ parent.title }}</option>{% endfor %}</select></div>
-      <div class="col-12"><div class="form-check"><input id="verified-{{ fact.id }}" class="form-check-input" type="checkbox" name="verified"><label class="form-check-label" for="verified-{{ fact.id }}">Проверено по официальному источнику</label></div></div>
-      <div class="col-12 d-flex gap-2 flex-wrap"><button class="btn btn-primary" name="action" value="save"><i class="bi bi-check2 me-1"></i>Сохранить</button><button class="btn btn-outline-secondary" name="action" value="unapprove" formnovalidate><i class="bi bi-x-circle me-1"></i>Снять подтверждение</button></div>
-    </form>
-    {% if fact.history %}<details class="mt-3"><summary>История: {{ fact.history|length }}</summary>{% for history in fact.history|reverse %}<div class="small py-2 border-bottom text-break">{{ history.created_at.strftime('%d.%m.%Y %H:%M') }} UTC · {{ history.snapshot.status }} · {{ history.snapshot.summary }}</div>{% endfor %}</details>{% endif %}
-  </details>
-  {% endif %}
-</section>
-{% else %}<p class="text-muted py-3">Подтверждённых источников пока нет</p>{% endfor %}
-<details class="mt-4"><summary class="fw-semibold">Добавить справочную запись вручную</summary>
-  <form method="post" action="{{ url_for('assistant.manual_fact', agent_id=agent.id) }}" class="row g-3 mt-1">
-    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <div class="col-md-6"><label class="form-label" for="manual-title">Название</label><input id="manual-title" name="title" class="form-control" maxlength="200" required></div>
-    <div class="col-md-3"><label class="form-label" for="manual-status">Статус</label><select id="manual-status" name="status" class="form-select">{% for status in ['UNKNOWN','UPCOMING','ACTIVE','FINISHED','EXPIRED'] %}<option>{{ status }}</option>{% endfor %}</select></div>
-    <div class="col-md-3"><label class="form-label" for="manual-code">Код из источника</label><input id="manual-code" name="code" class="form-control" maxlength="100"></div>
-    <div class="col-12"><label class="form-label" for="manual-summary">Справочный текст</label><textarea id="manual-summary" name="summary" class="form-control" rows="3" maxlength="1500" required></textarea></div>
-    <div class="col-12"><label class="form-label" for="manual-url">Официальный источник</label><input id="manual-url" type="url" name="source_url" class="form-control" maxlength="500" required></div>
-    <div class="col-12"><div class="form-check"><input id="manual-verified" class="form-check-input" type="checkbox" name="verified"><label for="manual-verified" class="form-check-label">Проверено по официальному источнику</label></div></div>
-    <div class="col-12"><button class="btn btn-primary"><i class="bi bi-plus-circle me-1"></i>Добавить запись</button></div>
-  </form>
-</details>
 {% else %}
-  {% if tab == 'review' %}
-    <h2 class="fs-5 mb-3">На проверке{% if review_count %} <span class="badge bg-secondary">{{ review_count }}</span>{% endif %}</h2>
-    {% if review_count > decisions|length %}<p class="small text-muted">Показаны последние {{ decisions|length }} решений.</p>{% endif %}
-  {% endif %}
-  {% if stats %}
-  <details class="mb-4">
-    <summary class="fw-semibold">Сводка по темам</summary>
-    <div class="d-flex gap-2 flex-wrap mt-2">{% for intent, count in stats %}<span class="small border rounded px-2 py-1">{{ intent_labels.get(intent, intent) }}: {{ count }}</span>{% endfor %}</div>
-  </details>
-  {% endif %}
-{% for decision in decisions %}
-<section class="border-bottom pb-3 mb-3">
-  <div class="d-flex align-items-center gap-2 flex-wrap mb-2">
-    <h3 class="fs-6 mb-0">{{ intent_labels.get(decision.intent, decision.intent) if decision.state not in ('QUEUED', 'ANALYZING') else state_labels.get(decision.state) }}</h3>
-    <span class="badge bg-{{ 'success' if decision.state in ['SENT','DELETED','BANNED','DELETED_BANNED'] else 'warning text-dark' if decision.state in ['REVIEW','UNCERTAIN','PARTIAL'] else 'secondary' }}">{{ state_labels.get(decision.state, decision.state) }}</span>
-    {% if decision.has_image %}<span class="small text-muted"><i class="bi bi-image me-1"></i>С изображением</span>{% endif %}
-  </div>
-  <div class="small text-muted mb-2">{{ decision.created_at.strftime('%d.%m.%Y %H:%M') }} UTC · #{{ decision.message_id }} · {{ decision.model }}</div>
-  {% if decision.memory_example_ids %}<div class="small text-muted text-break mb-2">Пояснения: {{ 'по смыслу' if decision.memory_method == 'semantic' else 'по словам' }} · {% for example_id in decision.memory_example_ids %}#{{ example_id }}{{ ', ' if not loop.last else '' }}{% endfor %}</div>{% endif %}
-  {% if agent.chat_id.startswith('-100') %}<a class="small" href="https://t.me/c/{{ agent.chat_id[4:] }}/{{ decision.message_id }}" target="_blank" rel="noopener noreferrer">Сообщение в Telegram</a>{% endif %}
-  {% if tab == 'review' %}
-    {% set recorded_text = review_messages.get((decision.message_id, decision.fingerprint)) %}
-    {% if recorded_text and recorded_text != '[PRIVATE MESSAGE]' %}<blockquote class="bg-light border-start border-3 px-3 py-2 mt-3 mb-2 text-break" style="white-space:pre-wrap">{{ recorded_text }}</blockquote>
-    {% elif recorded_text %}<p class="small text-muted mt-2 mb-1">Текст скрыт для защиты личных данных.</p>{% endif %}
-  {% endif %}
-  <div class="d-flex gap-2 flex-wrap small text-muted mt-2">
-    {% if decision.state not in ('QUEUED', 'ANALYZING') %}<span>{{ action_labels.get(decision.action, decision.action) }} · {{ language_labels.get(decision.language, decision.language) }} · {{ '%.0f'|format(decision.confidence * 100) }}%</span>{% endif %}
-  </div>
-  {% if decision.reason or decision.result %}<div class="small text-break mt-2">{{ decision.reason }}{% if decision.reason and decision.result %} · {% endif %}{{ decision.result }}</div>{% endif %}
-  {% if decision.ban_status or decision.delete_status %}{% set operation_names = {'PENDING':'Ожидает','RUNNING':'Выполняется','DONE':'Подтверждено','ERROR':'Отказ Telegram','UNCERTAIN':'Не подтверждено','SKIPPED':'Не запускалось'} %}<div class="small d-flex gap-3 flex-wrap mt-2"><span>Бан: {{ operation_names.get(decision.ban_status, 'Не запускалось') }}</span><span>Удаление: {{ operation_names.get(decision.delete_status, 'Не запускалось') }}</span></div>{% endif %}
-  {% if decision.state in ['QUEUED','ANALYZING'] %}<div class="small text-muted mt-2">Попыток анализа: {{ decision.analysis_attempts }} / 3{% if decision.next_analysis_at %} · Следующая проверка не раньше {{ decision.next_analysis_at.strftime('%d.%m.%Y %H:%M:%S') }} UTC{% endif %}</div>{% endif %}
-  {% if decision.reply %}<div class="small fw-semibold mt-3">{{ 'Предложенный ответ' if tab == 'review' else 'Ответ' }}</div><p class="text-break mt-1 mb-2" style="white-space:pre-wrap">{{ decision.reply }}</p>{% endif %}
-  {% if decision.state not in ['QUEUED','ANALYZING'] %}<a class="btn btn-sm btn-outline-secondary mt-2" href="{{ url_for('assistant.edit', agent_id=agent.id, tab='examples', correct=decision.id) }}"><i class="bi bi-pencil me-1"></i>Добавить исправление</a>{% endif %}
-  {% if decision.state == 'REVIEW' %}
-  <form method="post" action="{{ url_for('assistant.review', decision_id=decision.id) }}" class="mt-3">
-    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <input type="hidden" name="decision_created_at" value="{{ decision.created_at.isoformat() }}">
-    {% if agent.mode in ['ASSIST','AUTO'] %}<div class="form-check mb-2"><input id="confirm-{{ decision.id }}" name="confirm" type="checkbox" class="form-check-input"><label class="form-check-label small" for="confirm-{{ decision.id }}">Подтверждаю выбранное действие в Telegram</label></div>{% endif %}
-    <div class="d-flex gap-2 flex-wrap">
-      {% if agent.mode in ['ASSIST','AUTO'] and decision.reply and decision.action in ['REPLY','WARN'] %}<button class="btn btn-sm btn-primary" name="action" value="REPLY"><i class="bi bi-send me-1"></i>Отправить ответ</button>{% endif %}
-      {% if agent.mode in ['ASSIST','AUTO'] and agent.allow_delete %}<button class="btn btn-sm btn-outline-danger" name="action" value="DELETE"><i class="bi bi-trash me-1"></i>Удалить сообщение</button>{% endif %}
-      {% if agent.mode in ['ASSIST','AUTO'] and agent.allow_ban and decision.action == 'BAN' %}<button class="btn btn-sm btn-outline-danger" name="action" value="BAN"><i class="bi bi-person-slash me-1"></i>Забанить автора</button>{% endif %}
-      {% if agent.mode in ['ASSIST','AUTO'] and agent.allow_ban and agent.allow_delete and decision.action == 'DELETE_BAN' %}<button class="btn btn-sm btn-outline-danger" name="action" value="DELETE_BAN"><i class="bi bi-person-slash me-1"></i>Удалить и заблокировать</button>{% endif %}
-      <button class="btn btn-sm btn-outline-secondary" name="action" value="dismiss"><i class="bi bi-x me-1"></i>Отклонить</button>
-    </div>
-  </form>
-  {% endif %}
-</section>
-{% else %}<p class="text-muted py-3">{{ 'Нет решений, ожидающих проверки' if tab == 'review' else 'Решений пока нет' }}</p>{% endfor %}
+  <h2 class="fs-5 mb-3">Тесты и исправления</h2>
+  {% include '_assistant_examples.html' %}
 {% endif %}
 {% endblock %}

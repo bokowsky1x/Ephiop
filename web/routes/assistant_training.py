@@ -120,7 +120,7 @@ def teach(agent_id, decision_id):
             invalidate_decisions(agent)
             db.session.add(artifact)
         db.session.commit()
-        flash(('Правило сохранено в разделе «Сценарии». Разрешения удаления и бана не изменялись. '
+        flash(('Правило сохранено в разделе «Модерация». Разрешения удаления и бана не изменялись. '
                if is_rule else 'Пояснение сохранено для этого чата. ') +
               f'Обработано вопросов: {len(selected)}. Никаких действий в Telegram не выполнялось.'
               if artifact else f'Пропущено вопросов: {len(selected)}', 'success')
@@ -160,4 +160,4 @@ def save_rule(agent_id, rule_id=None):
         flash('Правила обновлены. Разрешения удаления и бана не изменялись.', 'success')
     except Exception as exc:
         fail(exc)
-    return redirect(url_for('assistant.edit', agent_id=agent_id, tab='scenarios', _anchor='moderation-title'))
+    return redirect(url_for('assistant.edit', agent_id=agent_id, tab='moderation', _anchor='moderation-title'))

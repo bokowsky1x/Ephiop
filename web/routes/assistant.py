@@ -17,6 +17,17 @@ assistant_bp = Blueprint('assistant', __name__)
 MODES = ('OFF', 'OBSERVE', 'ASSIST', 'AUTO')
 FLAGS = ('consent', 'community_replies', 'support_router', 'information', 'vision', 'scam_detection', 'allow_delete', 'allow_ban', 'semantic_memory')
 DELETE_FLAGS = ('delete_personal_data', 'delete_payment_data', 'delete_identity_documents')
+SETTING_FIELDS = {
+    'settings': ('name', 'mode', 'account_id', 'chat_id', 'channel_id', 'consent', 'vision'),
+    'moderation': ('allow_delete', 'allow_ban', 'scam_detection', *DELETE_FLAGS),
+    'advanced': ('fallback_language', 'language_profile', 'custom_language', 'language_instructions', 'glossary',
+                 'community_replies', 'information', 'semantic_memory', 'reply_confidence', 'moderation_confidence',
+                 'vision_confidence', 'ban_confidence', 'chat_cooldown', 'user_cooldown', 'intent_cooldown', 'fact_max_age_hours'),
+}
+REVIEW_ACTIONS = {
+    'replies': ('REPLY', 'WARN'),
+    'moderation': ('DELETE', 'BAN', 'DELETE_BAN', 'MODERATE'),
+}
 
 
 def csrf():
@@ -78,8 +89,7 @@ def locale_fields(agent, data, language, mode, support_router):
     return locale
 
 
-def settings(agent):
-    data = request.form
+def settings(agent, data):
     name, mode = data.get('name', '').strip(), data.get('mode', '')
     if not name or len(name) > 100 or mode not in MODES:
         raise ValueError('Укажите название и режим работы')
@@ -141,11 +151,51 @@ def settings(agent):
     agent.revision = (agent.revision or 0) + 1
 
 
+def section_settings(agent, section):
+    form = request.form
+    if (form.get('agent_created_at') != agent.created_at.isoformat()
+            or form.get('agent_revision') != str(agent.revision)):
+        raise ValueError('Настройки изменились. Обновите страницу')
+    section_fields = SETTING_FIELDS[section]
+    data = {}
+    for fields in SETTING_FIELDS.values():
+        for key in fields:
+            value = getattr(agent, key)
+            if key in FLAGS or key in DELETE_FLAGS:
+                data[key] = form.get(key) if key in section_fields else ('on' if value else '')
+            elif key in section_fields:
+                data[key] = form.get(key, str(value) if value is not None else '')
+            elif value is not None:
+                data[key] = str(value)
+    data['support_router'] = 'on' if agent.support_router else ''
+    data['auto_confirm'] = form.get('auto_confirm')
+    return data
+
+
+def review_context(agent_id, query):
+    category = request.args.get('category', 'all')
+    if category in REVIEW_ACTIONS:
+        query = query.filter(AIDecision.action.in_(REVIEW_ACTIONS[category]))
+    else:
+        category = 'all'
+    page = max(1, min(request.args.get('page', 1, type=int), 100000))
+    items = query.order_by(AIDecision.id.desc()).paginate(page=page, per_page=20, error_out=False)
+    if not items.items and items.total and items.page > 1:
+        items = query.order_by(AIDecision.id.desc()).paginate(page=items.pages, per_page=20, error_out=False)
+    case_id = request.args.get('case', type=int)
+    selected = next((item for item in items.items if item.id == case_id), None)
+    selected = selected or (items.items[0] if items.items else None)
+    message = AIMessage.query.filter_by(agent_id=agent_id, message_id=selected.message_id,
+                                       fingerprint=selected.fingerprint).first() if selected else None
+    return dict(review_page=items, review_category=category, selected_case=selected,
+                recorded_text=message.text if message else '')
+
+
 @assistant_bp.post('/add')
 def add():
     agent = AIAgent()
     try:
-        settings(agent)
+        settings(agent, request.form)
         db.session.add(agent)
         db.session.commit()
         flash('Ассистент назначен. Подключение аккаунта и членство в чате не менялись.', 'success')
@@ -160,21 +210,24 @@ def add():
 @assistant_bp.route('/<int:agent_id>', methods=['GET', 'POST'])
 def edit(agent_id):
     agent = AIAgent.query.get_or_404(agent_id)
+    tab = request.args.get('tab', 'review')
     if request.method == 'POST':
+        section = request.form.get('section')
+        if section and section not in SETTING_FIELDS:
+            abort(400)
+        tab = section or 'settings'
         try:
             if AIDecision.query.filter_by(agent_id=agent.id, state='RUNNING').first():
                 raise ValueError('Дождитесь завершения текущего действия')
-            settings(agent)
+            settings(agent, section_settings(agent, section) if section else request.form)
             AIDecision.query.filter_by(agent_id=agent.id).filter(AIDecision.state.in_(('READY', 'REVIEW'))).update({'state': 'STALE'}, synchronize_session='fetch')
             db.session.commit()
             flash('Настройки сохранены', 'success')
-            return redirect(url_for('assistant.edit', agent_id=agent.id, tab='settings'))
+            return redirect(url_for('assistant.edit', agent_id=agent.id, tab=tab))
         except Exception as exc:
             fail(exc)
-    tab = 'settings' if request.method == 'POST' else request.args.get('tab', 'review')
-    tab = 'scenarios' if tab == 'moderation' else tab
     if tab not in ('journal', 'review', 'knowledge', 'deleted', 'scam', 'examples', 'training',
-                   'scenarios', 'queue', 'settings', 'diagnostics'):
+                   'scenarios', 'moderation', 'queue', 'settings', 'diagnostics', 'advanced'):
         tab = 'review'
     query = AIDecision.query.filter_by(agent_id=agent.id)
     review_count = query.filter_by(state='REVIEW').count()
@@ -187,12 +240,7 @@ def edit(agent_id):
     elif tab == 'scam':
         query = query.filter(AIDecision.intent.in_(('SCAM', 'FAKE_AGENT', 'FAKE_SUPPORT')))
     activity_tabs = ('journal', 'queue', 'deleted', 'scam')
-    decisions = query.order_by(AIDecision.id.desc()).limit(100).all() if tab in (*activity_tabs, 'review') else []
-    review_messages = {}
-    if tab == 'review' and decisions:
-        messages = AIMessage.query.filter_by(agent_id=agent.id).filter(
-            AIMessage.message_id.in_([decision.message_id for decision in decisions])).all()
-        review_messages = {(message.message_id, message.fingerprint): message.text for message in messages}
+    decisions = query.order_by(AIDecision.id.desc()).limit(100).all() if tab in activity_tabs else []
     stats = (db.session.query(AIDecision.intent, db.func.count(AIDecision.id))
              .filter_by(agent_id=agent.id).group_by(AIDecision.intent).all()) if tab == 'journal' else []
     from web.routes.assistant_examples import example_context
@@ -200,14 +248,15 @@ def edit(agent_id):
     return render_template('assistant_edit.html', agent=agent, modes=MODES, csrf_token=csrf(), tab=tab,
         mode_labels=MODE_LABELS, action_labels=ACTION_LABELS, classification_labels=CLASSIFICATION_LABELS,
         intent_labels=INTENT_LABELS, state_labels=STATE_LABELS,
+        **(review_context(agent.id, query) if tab == 'review' else {}),
         **(example_context(agent) if tab == 'examples' else {}),
         **(training_context(agent, tab) if tab == 'training' else {}),
         moderation_rules=(AIModerationRule.query.filter_by(agent_id=agent.id)
-                          .order_by(AIModerationRule.id.desc()).all()) if tab == 'scenarios' else [],
+                          .order_by(AIModerationRule.id.desc()).all()) if tab == 'moderation' else [],
         training_count=AIDecision.query.filter_by(agent_id=agent.id, training_needed=True, training_status='OPEN').filter(
             ~AIDecision.state.in_(('QUEUED', 'ANALYZING', 'RUNNING', 'SENT', 'DELETED', 'BANNED', 'DELETED_BANNED', 'PARTIAL', 'UNCERTAIN'))).count(),
         accounts=Account.query.filter_by(status='authorized').all() if tab == 'settings' else [],
-        decisions=decisions, review_count=review_count, review_messages=review_messages,
+        decisions=decisions, review_count=review_count,
         facts=AIFact.query.filter_by(agent_id=agent.id).order_by(AIFact.id.desc()).limit(100).all() if tab == 'knowledge' else [],
         stats=stats, connected=bool(current_app.telegram_manager and agent.account_id in current_app.telegram_manager.connected_accounts),
         health=checks(current_app, agent, session.get('assistant_checks', {}).get(str(agent.id))) if tab == 'diagnostics' else None)
@@ -363,7 +412,10 @@ def review(decision_id):
             raise ValueError('Неизвестное действие')
     except Exception as exc:
         fail(exc)
-    return redirect(url_for('assistant.edit', agent_id=agent_id, tab='review'))
+    category = request.form.get('category')
+    return redirect(url_for('assistant.edit', agent_id=agent_id, tab='review',
+                            category=category if category in REVIEW_ACTIONS else None,
+                            page=request.form.get('page', type=int)))
 
 
 @assistant_bp.post('/<int:agent_id>/site')

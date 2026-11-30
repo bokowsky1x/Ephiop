@@ -1,0 +1,31 @@
+<nav class="agent-links mb-3" aria-label="Фильтры журнала">
+  {% for key, label in [('journal','Все решения'), ('queue','Очередь анализа'), ('deleted','Удаления'), ('scam','Мошенничество')] %}
+  <a class="{{ 'active' if tab == key }}" href="{{ url_for('assistant.edit', agent_id=agent.id, tab=key) }}"{% if tab == key %} aria-current="page"{% endif %}>{{ label }}</a>
+  {% endfor %}
+</nav>
+{% if stats %}
+  <details class="mb-4">
+    <summary class="fw-semibold">Сводка по темам</summary>
+    <div class="d-flex gap-2 flex-wrap mt-2">{% for intent, count in stats %}<span class="small border rounded px-2 py-1">{{ intent_labels.get(intent, intent) }}: {{ count }}</span>{% endfor %}</div>
+  </details>
+  {% endif %}
+{% for decision in decisions %}
+<section class="border-bottom pb-3 mb-3">
+  <div class="d-flex align-items-center gap-2 flex-wrap mb-2">
+    <h3 class="fs-6 mb-0">{{ intent_labels.get(decision.intent, decision.intent) if decision.state not in ('QUEUED', 'ANALYZING') else state_labels.get(decision.state) }}</h3>
+    <span class="badge bg-{{ 'success' if decision.state in ['SENT','DELETED','BANNED','DELETED_BANNED'] else 'warning text-dark' if decision.state in ['REVIEW','UNCERTAIN','PARTIAL'] else 'secondary' }}">{{ state_labels.get(decision.state, decision.state) }}</span>
+    {% if decision.has_image %}<span class="small text-muted"><i class="bi bi-image me-1"></i>С изображением</span>{% endif %}
+  </div>
+  <div class="small text-muted mb-2">{{ decision.created_at.strftime('%d.%m.%Y %H:%M') }} UTC · #{{ decision.message_id }} · {{ decision.model }}</div>
+  {% if decision.memory_example_ids %}<div class="small text-muted text-break mb-2">Пояснения: {{ 'по смыслу' if decision.memory_method == 'semantic' else 'по словам' }} · {% for example_id in decision.memory_example_ids %}#{{ example_id }}{{ ', ' if not loop.last else '' }}{% endfor %}</div>{% endif %}
+  {% if agent.chat_id.startswith('-100') %}<a class="small" href="https://t.me/c/{{ agent.chat_id[4:] }}/{{ decision.message_id }}" target="_blank" rel="noopener noreferrer">Сообщение в Telegram</a>{% endif %}
+  <div class="d-flex gap-2 flex-wrap small text-muted mt-2">
+    {% if decision.state not in ('QUEUED', 'ANALYZING') %}<span>{{ action_labels.get(decision.action, decision.action) }} · {{ language_labels.get(decision.language, decision.language) }} · {{ '%.0f'|format(decision.confidence * 100) }}%</span>{% endif %}
+  </div>
+  {% if decision.reason or decision.result %}<div class="small text-break mt-2">{{ decision.reason }}{% if decision.reason and decision.result %} · {% endif %}{{ decision.result }}</div>{% endif %}
+  {% if decision.ban_status or decision.delete_status %}{% set operation_names = {'PENDING':'Ожидает','RUNNING':'Выполняется','DONE':'Подтверждено','ERROR':'Отказ Telegram','UNCERTAIN':'Не подтверждено','SKIPPED':'Не запускалось'} %}<div class="small d-flex gap-3 flex-wrap mt-2"><span>Бан: {{ operation_names.get(decision.ban_status, 'Не запускалось') }}</span><span>Удаление: {{ operation_names.get(decision.delete_status, 'Не запускалось') }}</span></div>{% endif %}
+  {% if decision.state in ['QUEUED','ANALYZING'] %}<div class="small text-muted mt-2">Попыток анализа: {{ decision.analysis_attempts }} / 3{% if decision.next_analysis_at %} · Следующая проверка не раньше {{ decision.next_analysis_at.strftime('%d.%m.%Y %H:%M:%S') }} UTC{% endif %}</div>{% endif %}
+  {% if decision.reply %}<div class="small fw-semibold mt-3">Ответ</div><p class="text-break mt-1 mb-2" style="white-space:pre-wrap">{{ decision.reply }}</p>{% endif %}
+  {% if decision.state not in ['QUEUED','ANALYZING'] %}<a class="btn btn-sm btn-outline-secondary mt-2" href="{{ url_for('assistant.edit', agent_id=agent.id, tab='examples', correct=decision.id) }}"><i class="bi bi-pencil me-1"></i>Добавить исправление</a>{% endif %}
+</section>
+{% else %}<p class="text-muted py-3">Решений пока нет</p>{% endfor %}

@@ -22,8 +22,7 @@
       <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('assistant.edit', agent_id=agent.id, tab='knowledge') }}"><i class="bi bi-book me-1"></i>Источники</a>
     </div>
   </div>
-  <details class="mt-3">
-    <summary class="fw-semibold">Контакт и шаблоны поддержки</summary>
+  <h3 class="fs-6 mt-4 mb-2">Контакт и шаблоны поддержки</h3>
     <form class="row g-3 mt-1" method="post" action="{{ url_for('assistant.save_support', agent_id=agent.id) }}" style="max-width:850px">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
       <input type="hidden" name="agent_created_at" value="{{ agent.created_at.isoformat() }}">
@@ -34,12 +33,4 @@
       <div class="col-12"><div class="form-check"><input id="support-enabled" name="support_router" class="form-check-input" type="checkbox" {{ 'checked' if agent.support_router }}><label class="form-check-label" for="support-enabled">Направлять в официальную поддержку</label></div></div>
       <div class="col-12"><button class="btn btn-primary" type="submit"><i class="bi bi-check2 me-1"></i>Сохранить поддержку</button></div>
     </form>
-  </details>
-</section>
-<section aria-labelledby="moderation-title">
-  <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
-    <h2 id="moderation-title" class="fs-5 mb-0">Модерация</h2>
-    <a class="btn btn-sm btn-outline-primary" href="{{ url_for('assistant.edit', agent_id=agent.id, tab='examples', scenario='spam') }}"><i class="bi bi-play me-1"></i>Тест на спам</a>
-  </div>
-  {% include '_assistant_moderation.html' %}
 </section>

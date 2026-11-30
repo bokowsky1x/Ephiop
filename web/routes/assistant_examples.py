@@ -63,8 +63,9 @@ def target(agent_id, example_id):
     return agent, example
 
 
-def back(agent_id):
-    return redirect(url_for('assistant.edit', agent_id=agent_id, tab='examples'))
+def back(agent_id, example_id=None):
+    return redirect(url_for('assistant.edit', agent_id=agent_id, tab='examples',
+                            _anchor=f'example-{example_id}' if example_id else None))
 
 
 @assistant_bp.post('/<int:agent_id>/examples/add')
@@ -115,6 +116,7 @@ def add_example(agent_id):
         db.session.add(example)
         db.session.commit()
         flash('Пример сохранён. Действия в Telegram не выполнялись.', 'success')
+        return back(agent_id, example.id)
     except Exception as exc:
         fail(exc)
     return back(agent_id)
@@ -176,7 +178,7 @@ def run_example(agent_id, example_id):
         existing = AIReplayRun.query.filter_by(example_id=example_id, request_token=request_token).first()
         if existing:
             flash('Этот запрос уже зарегистрирован. Повторный вызов AI не выполнялся.', 'info')
-            return back(agent_id)
+            return back(agent_id, example_id)
         if request.form.get('confirm_ai') != 'on':
             raise ValueError('Подтвердите передачу обезличенного примера в OpenAI и платный запрос')
         if not agent.consent or not current_app.config.get('OPENAI_API_KEY'):
@@ -206,4 +208,4 @@ def run_example(agent_id, example_id):
         flash('Повторный запуск не выполнен', 'info')
     except Exception as exc:
         fail(exc)
-    return back(agent_id)
+    return back(agent_id, example_id)

@@ -9,11 +9,11 @@
   {% else %}<tr><td colspan="6" class="text-muted py-4">Ассистенты пока не назначены</td></tr>{% endfor %}
   </tbody></table>
 </div>
-<section style="max-width:1000px">
-  <h2 class="fs-6 fw-semibold mb-3">Назначить ассистента</h2>
-  <form method="post" action="{{ url_for('assistant.add') }}">
+<details style="max-width:1000px" {{ 'open' if not agents }}>
+  <summary class="fw-semibold">Назначить ассистента</summary>
+  <form method="post" action="{{ url_for('assistant.add') }}" class="mt-3">
     {% set agent = none %}{% include '_assistant_settings.html' %}
     <button class="btn btn-primary mt-4" type="submit"><i class="bi bi-person-check me-1"></i>Назначить</button>
   </form>
-</section>
+</details>
 {% endblock %}

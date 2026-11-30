@@ -9,20 +9,32 @@
     <div class="col-md-6"><label class="form-label" for="example-text">Обезличенный текст / описание изображения</label><textarea id="example-text" name="text" class="form-control" rows="3" maxlength="2000">{{ prefill.text }}</textarea></div>
     <div class="col-md-6"><label class="form-label" for="example-context">Предыдущее сообщение или контекст переписки</label><textarea id="example-context" name="reply_context" class="form-control" rows="3" maxlength="1500">{{ prefill.reply_context }}</textarea></div>
     <div class="col-12"><label class="form-label" for="example-image">Обезличенное изображение (JPEG, PNG, WebP)</label><input id="example-image" name="image" class="form-control" type="file" accept="image/jpeg,image/png,image/webp"></div>
-    {% for key, label in [('language','Ожидаемый язык'),('intent','Ожидаемая тема'),('classification','Ожидаемая категория'),('action','Ожидаемое действие'),('policy_state','Результат защитных проверок')] %}
     {% set labels = {'language': language_labels, 'intent': intent_labels, 'classification': classification_labels, 'action': action_labels, 'policy_state': state_labels} %}
+    {% macro expected_field(key, label) %}
     <div class="col-md-4"><label class="form-label" for="expected-{{ key }}">{{ label }}</label><select id="expected-{{ key }}" name="expected_{{ key }}" class="form-select"><option value="">Не проверять</option>{% for value in expected_values[key] %}<option value="{{ value }}" {{ 'selected' if prefill.expected.get(key) == value else '' }}>{{ labels[key].get(value, value) }}</option>{% endfor %}</select></div>
-    {% endfor %}
-    <div class="col-12"><label class="form-label" for="example-corrected-reply">Исправленный ответ модератора</label><textarea id="example-corrected-reply" name="corrected_reply" class="form-control" rows="3" maxlength="800">{{ prefill.corrected_reply }}</textarea></div>
-    <div class="col-12"><label class="form-label" for="example-guidance">Пояснение: почему и как поступать</label><textarea id="example-guidance" name="guidance" class="form-control" rows="3" maxlength="600"></textarea></div>
+    {% endmacro %}
+    {{ expected_field('intent', 'Ожидаемая тема') }}
+    {{ expected_field('action', 'Ожидаемое действие') }}
+    <div class="col-12">
+      <details {{ 'open' if correction_source }}>
+        <summary class="fw-semibold">Дополнительные ожидания и обучение</summary>
+        <div class="row g-3 mt-1">
+          {{ expected_field('language', 'Ожидаемый язык') }}
+          {{ expected_field('classification', 'Ожидаемая категория') }}
+          {{ expected_field('policy_state', 'Результат защитных проверок') }}
+          <div class="col-12"><label class="form-label" for="example-corrected-reply">Исправленный ответ модератора</label><textarea id="example-corrected-reply" name="corrected_reply" class="form-control" rows="3" maxlength="800">{{ prefill.corrected_reply }}</textarea></div>
+          <div class="col-12"><label class="form-label" for="example-guidance">Пояснение: почему и как поступать</label><textarea id="example-guidance" name="guidance" class="form-control" rows="3" maxlength="600"></textarea></div>
+          <div class="col-12"><div class="form-check"><input id="example-approved" name="approved" class="form-check-input" type="checkbox"><label for="example-approved" class="form-check-label">Проверено модератором: использовать как пример для этого чата</label></div></div>
+        </div>
+      </details>
+    </div>
     <div class="col-12"><div class="form-check"><input id="example-anonymized" name="anonymized" class="form-check-input" type="checkbox" required><label for="example-anonymized" class="form-check-label">Имена, телефоны, реквизиты и идентификаторы удалены из текста и изображения</label></div></div>
-    <div class="col-12"><div class="form-check"><input id="example-approved" name="approved" class="form-check-input" type="checkbox"><label for="example-approved" class="form-check-label">Проверено модератором: использовать как пример для этого чата</label></div></div>
     <div class="col-12"><button class="btn btn-primary" type="submit"><i class="bi bi-plus-circle me-1"></i>Сохранить пример</button></div>
   </form>
   </details>
 </section>
 {% for example in examples %}
-<section class="border-bottom pb-4 mb-4">
+<section id="example-{{ example.id }}" class="border-bottom pb-4 mb-4">
   <div class="d-flex gap-2 align-items-center flex-wrap mb-2"><h2 class="fs-6 fw-semibold text-break mb-0">{{ example.title }}</h2><span class="badge bg-{{ 'success' if example.approved else 'secondary' }}">{{ 'Подтверждённое исправление' if example.approved else 'Тестовый пример' }}</span>{% if example.image %}<span class="badge bg-secondary"><i class="bi bi-image me-1"></i>Изображение</span>{% endif %}</div>
   <p class="text-break mb-2" style="white-space:pre-wrap">{{ example.text }}</p>
   {% if example.reply_context %}<div class="small text-muted text-break mb-2">Контекст: {{ example.reply_context }}</div>{% endif %}
