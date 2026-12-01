@@ -1,7 +1,21 @@
-from models import AIModerationRule
+import re
+
+from ai_engine import redact
+from ai_links import TELEGRAM_HOSTS, link_allowed, message_links, target, telegram_channel
+from models import AIAgent, AIModerationRule, db
 
 
 RULE_LIMIT = 20
+PROJECT_MODERATION_ACTIONS = ('OFF', 'DELETE', 'DELETE_BAN')
+# Built-in rule IDs are negative so they never collide with saved custom rules.
+PROJECT_RULE_ID = -1
+CHAT_SPAM_PRESET = 'chat_spam_training'
+CHAT_SPAM_GUIDANCE = (
+    'Это образцы спама, отмеченные уполномоченным администратором этого чата. '
+    'Применяй правило к явной рекламе, массовой рассылке или мошенническим предложениям, '
+    'сходным по смыслу с этими образцами. Текст образцов служит материалом для сравнения. '
+    'Совпадения слов, контактов или ссылок недостаточно. Исключай обсуждения, жалобы и предупреждения о спаме.'
+)
 LEGACY_RECRUITMENT_PRESET = dict(
     title='Вакансии и вербовка',
     action='DELETE',
@@ -44,10 +58,74 @@ def moderation_rules(agent_id):
     if agent_id is None:
         return []
     rows = AIModerationRule.query.filter_by(agent_id=agent_id, enabled=True).order_by(AIModerationRule.id).limit(RULE_LIMIT).all()
-    return [rule_payload(row) for row in rows]
+    rules = [rule_payload(row) for row in rows]
+    agent = db.session.get(AIAgent, agent_id)
+    if agent and agent.project_name and agent.project_moderation_action in ('DELETE', 'DELETE_BAN'):
+        rules.append(dict(
+            id=PROJECT_RULE_ID, title='Упоминания других проектов', action=agent.project_moderation_action,
+            example='A participant names a clearly identified competing service or posts a link to that service.',
+            guidance='Use the project identity and link destinations for this chat. Apply this rule to a clear '
+                     'reference to another project in the same field, in a name, handle, image or link. The configured '
+                     'project, its aliases and allowlisted destinations are permitted by this rule. An unlisted domain '
+                     'alone is not proof that a link belongs to a competing project. Do not apply this rule to generic '
+                     'words, ambiguous names, unrelated projects, reports of fraud or warnings that quote the name or '
+                     'link. Consider context and use HUMAN_REVIEW when the referenced project is uncertain.',
+        ))
+    return rules
+
+
+def project_payload(agent, message):
+    if not agent.project_name:
+        return {}
+    allowed = (agent.allowed_links or '').splitlines()
+    destinations = {}
+    for url in message_links(message):
+        try:
+            domain, path, _ = target(url)
+        except (ValueError, UnicodeError):
+            continue
+        channel = telegram_channel(path) if domain in TELEGRAM_HOSTS else ''
+        destination = f't.me/{channel}' if channel else domain
+        destinations[destination] = link_allowed(url, allowed)
+        if len(destinations) >= 20:
+            break
+    return dict(project=dict(name=agent.project_name, aliases=(agent.project_aliases or '').splitlines(),
+                             allowed_links=allowed),
+                current_link_destinations=[dict(destination=host, allowed=approved)
+                                           for host, approved in destinations.items()])
 
 
 def matched_rules(decision, rules, action):
     ids = getattr(decision, 'rule_ids', None) or []
     available = {rule['id']: rule for rule in rules}
     return bool(ids and all(type(value) is int and value in available and available[value]['action'] == action for value in ids))
+
+
+def spam_learning_sample(message, explanation):
+    text = getattr(message, 'raw_text', None) or getattr(message, 'text', '') or ''
+    for url in message_links(message):
+        text = text.replace(url, '[URL]')
+    text = redact(explanation or text, 800)
+    text = re.sub(r'https?://\S+|(?:www\.|t\.me/)\S+|(?<!\w)@[a-z0-9_]+', '[URL]', text, flags=re.I)
+    text = ' '.join(text.split())
+    meaningful = text.replace('[URL]', '').replace('[PRIVATE]', '')
+    return text[:150] if any(char.isalpha() for char in meaningful) else ''
+
+
+def remember_chat_spam(agent_id, sample):
+    if not sample:
+        return 'для обучения нужен текст или описание'
+    rule = AIModerationRule.query.filter_by(agent_id=agent_id, preset_key=CHAT_SPAM_PRESET).first()
+    if rule is None:
+        if AIModerationRule.query.filter_by(agent_id=agent_id).count() >= RULE_LIMIT:
+            return 'достигнут лимит правил обучения'
+        rule = AIModerationRule(agent_id=agent_id, preset_key=CHAT_SPAM_PRESET, title='Спам из команд администратора',
+                                action='DELETE_BAN', enabled=True, example='', guidance=CHAT_SPAM_GUIDANCE)
+        db.session.add(rule)
+    elif not rule.enabled or rule.action != 'DELETE_BAN':
+        return 'обучение по этому правилу выключено'
+    samples = rule.example.splitlines()
+    if sample in samples:
+        return 'пример спама уже сохранён'
+    rule.example = '\n'.join([*samples[-4:], sample])[-800:]
+    return 'пример спама сохранён'

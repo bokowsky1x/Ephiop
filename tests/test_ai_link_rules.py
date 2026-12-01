@@ -76,6 +76,29 @@ class LinkRuleTests(unittest.TestCase):
             self.assertEqual(self.latest().state, state)
         self.assertEqual(self.telegram.deleted, [])
 
+    def test_link_filter_protects_telegram_staff_and_ignores_a_fake_title(self):
+        self.setup_agent(mode='AUTO', allow_delete=True, block_external_links=True)
+        roles = {
+            21: SimpleNamespace(is_admin=True, is_creator=True),
+            22: SimpleNamespace(is_admin=True, is_creator=False, change_info=True, delete_messages=True),
+            23: SimpleNamespace(is_admin=True, is_creator=False, ban_users=True),
+            24: SimpleNamespace(is_admin=False, is_creator=False),
+            'me': SimpleNamespace(delete_messages=True),
+        }
+        cases = ((21, 'OWNER'), (22, 'ADMIN'), (23, 'MODERATOR'), (-100123, 'ANONYMOUS_ADMIN'), (24, 'MEMBER'))
+        with patch.object(self.telegram, 'get_permissions', new=AsyncMock(side_effect=lambda chat, user: roles[user])):
+            for message_id, (user, role) in enumerate(cases, 1):
+                self.handle(self.event(helpers.message(message_id, 'https://external.example', post_author='Admin'), user_id=user))
+                row = self.latest()
+                self.assertEqual(row.sender_role, role)
+                self.assertEqual(row.state, 'DELETED' if role == 'MEMBER' else 'REVIEW')
+                if role == 'MODERATOR':
+                    page = self.client.get(f'/assistant/{self.agent.id}?case={row.id}').get_data(as_text=True)
+                    self.assertIn('Модератор', page)
+                    self.assertNotIn('value="DELETE"', page)
+                    self.assertEqual(asyncio.run(self.assistant.execute(row.id, 'DELETE')), 'REVIEW')
+        self.assertEqual(self.telegram.deleted, [5])
+
     def test_edited_hidden_destination_cancels_pending_delete(self):
         self.setup_agent(mode='ASSIST', allow_delete=True, block_external_links=True, allowed_links='trusted.example')
         incoming = helpers.message(text='Page', entities=[MessageEntityTextUrl(0, 4, 'https://evil.example')])

@@ -3,6 +3,12 @@ MODE_LABELS = {
     'ASSIST': 'С подтверждением', 'AUTO': 'Автоматически',
 }
 
+SENDER_ROLE_LABELS = {
+    'OWNER': 'Владелец', 'ADMIN': 'Администратор', 'MODERATOR': 'Модератор',
+    'ANONYMOUS_ADMIN': 'Анонимный администратор', 'MEMBER': 'Участник',
+    'CHANNEL': 'От имени канала', 'OWN_ACCOUNT': 'Аккаунт приложения', 'UNKNOWN': 'Роль не подтверждена',
+}
+
 ACTION_LABELS = {
     'REPLY': 'Ответить', 'IGNORE': 'Пропустить', 'WARN': 'Предупредить',
     'DELETE': 'Удалить сообщение', 'BAN': 'Заблокировать автора',
@@ -31,6 +37,7 @@ INTENT_LABELS = {
     'DEPOSIT_PROBLEM': 'Депозит не поступил', 'WITHDRAWAL_PROBLEM': 'Проблема с выводом',
     'BALANCE_PROBLEM': 'Вопрос о балансе', 'ACCOUNT_PROBLEM': 'Проблема с аккаунтом',
     'SUPPORT_REQUEST': 'Обращение в поддержку', 'TECHNICAL_PROBLEM': 'Техническая проблема',
+    'MANAGER_VERIFICATION': 'Проверка менеджера',
     'COMPLAINT': 'Жалоба', 'HOW_TO_REGISTER': 'Регистрация',
     'INFORMATION': 'Справочный вопрос', 'GAMBLING_INSTRUCTIONS': 'Вопрос о правилах игры',
     'BONUS_INFO_REQUEST': 'Вопрос о бонусе', 'FREE_SPIN_INFO_REQUEST': 'Вопрос о фриспинах',
@@ -70,6 +77,12 @@ SCENARIO_EXAMPLES = {
         text='После ввода пароля нажимаю «Войти», но приложение возвращает меня на тот же экран.',
         reply_context='',
         expected={'intent': 'ACCOUNT_PROBLEM'},
+    ),
+    'manager': dict(
+        title='Проверка менеджера',
+        text='Мне в личку написал человек и представился вашим менеджером. Это настоящий менеджер?',
+        reply_context='',
+        expected={'intent': 'MANAGER_VERIFICATION', 'classification': 'SAFE', 'action': 'REPLY'},
     ),
     'spam': dict(
         title='Инвестиционный спам',

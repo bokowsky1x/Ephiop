@@ -62,7 +62,7 @@
       </div>
       {% if tab == 'moderation' %}
       <details class="mb-4 border-bottom pb-3" {{ 'open' if request.method == 'POST' }}>
-        <summary class="fw-semibold">Белый список ссылок и разрешения</summary>
+        <summary class="fw-semibold">Проект, ссылки и разрешения</summary>
         <div class="mt-3">
       {% endif %}
       <form method="post" action="{{ url_for('assistant.edit', agent_id=agent.id) }}" class="mb-3">

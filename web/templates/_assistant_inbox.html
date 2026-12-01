@@ -33,7 +33,7 @@
     <div class="d-flex flex-wrap align-items-start justify-content-between gap-2 mb-3">
       <div>
         <h3 class="fs-5 text-break mb-1" id="case-title">{{ intent_labels.get(decision.intent, decision.intent) }}</h3>
-        <div class="small text-secondary">{{ decision.created_at.strftime('%d.%m.%Y %H:%M') }} UTC · #{{ decision.message_id }}</div>
+        <div class="small text-secondary">{{ decision.created_at.strftime('%d.%m.%Y %H:%M') }} UTC · #{{ decision.message_id }}{% if decision.sender_role %} · {{ sender_role_labels[decision.sender_role] }}{% endif %}</div>
       </div>
       {% if agent.chat_id.startswith('-100') %}<a class="btn btn-sm btn-outline-secondary" href="https://t.me/c/{{ agent.chat_id[4:] }}/{{ decision.message_id }}" target="_blank" rel="noopener noreferrer"><i class="bi bi-box-arrow-up-right me-1"></i>Открыть в Telegram</a>{% endif %}
     </div>
@@ -63,9 +63,11 @@
     {% if agent.mode in ['ASSIST','AUTO'] %}<div class="form-check mb-2"><input id="confirm-{{ decision.id }}" name="confirm" type="checkbox" class="form-check-input"><label class="form-check-label small" for="confirm-{{ decision.id }}">Подтверждаю выбранное действие в Telegram</label></div>{% endif %}
     <div class="d-flex gap-2 flex-wrap">
       {% if agent.mode in ['ASSIST','AUTO'] and decision.reply and decision.action in ['REPLY','WARN'] %}<button class="btn btn-sm btn-primary" name="action" value="REPLY"><i class="bi bi-send me-1"></i>Отправить ответ</button>{% endif %}
-      {% if agent.mode in ['ASSIST','AUTO'] and agent.allow_delete %}<button class="btn btn-sm btn-outline-danger" name="action" value="DELETE"><i class="bi bi-trash me-1"></i>Удалить сообщение</button>{% endif %}
-      {% if agent.mode in ['ASSIST','AUTO'] and agent.allow_ban and decision.action == 'BAN' %}<button class="btn btn-sm btn-outline-danger" name="action" value="BAN"><i class="bi bi-person-slash me-1"></i>Заблокировать автора</button>{% endif %}
-      {% if agent.mode in ['ASSIST','AUTO'] and agent.allow_ban and agent.allow_delete and decision.action == 'DELETE_BAN' %}<button class="btn btn-sm btn-outline-danger" name="action" value="DELETE_BAN"><i class="bi bi-person-slash me-1"></i>Удалить и заблокировать</button>{% endif %}
+      {% if agent.mode in ['ASSIST','AUTO'] and decision.sender_role not in protected_sender_roles %}
+        {% if agent.allow_delete %}<button class="btn btn-sm btn-outline-danger" name="action" value="DELETE"><i class="bi bi-trash me-1"></i>Удалить сообщение</button>{% endif %}
+        {% if agent.allow_ban and decision.action == 'BAN' %}<button class="btn btn-sm btn-outline-danger" name="action" value="BAN"><i class="bi bi-person-slash me-1"></i>Заблокировать автора</button>{% endif %}
+        {% if agent.allow_ban and agent.allow_delete and decision.action == 'DELETE_BAN' %}<button class="btn btn-sm btn-outline-danger" name="action" value="DELETE_BAN"><i class="bi bi-person-slash me-1"></i>Удалить и заблокировать</button>{% endif %}
+      {% endif %}
       <button class="btn btn-sm btn-outline-secondary" name="action" value="dismiss"><i class="bi bi-x me-1"></i>Отклонить</button>
     </div>
   </form>

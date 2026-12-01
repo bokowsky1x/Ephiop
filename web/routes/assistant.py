@@ -1,18 +1,20 @@
 from datetime import datetime
 import math
+import re
 import secrets
 
 from flask import Blueprint, abort, current_app, flash, redirect, render_template, request, session, url_for
 from sqlalchemy.exc import IntegrityError
 
+from ai_assistant import PROTECTED_SENDER_ROLES
 from ai_engine import redact
 from ai_locales import LANGUAGE_LABELS, NOTICE_LANGUAGES, parse_glossary, valid_contact
-from ai_moderation import MODERATION_PRESETS
+from ai_moderation import MODERATION_PRESETS, PROJECT_MODERATION_ACTIONS
 from ai_health import checks, telegram_checks
 from ai_knowledge import STATUSES, archive, import_site, ingest, source_url_allowed, telegram_source
 from ai_links import normalize_allowlist
 from models import Account, AIAgent, AIDecision, AIExample, AIReplayRun, AIModerationRule, AIFact, AIFactHistory, AIMessage, AIUserContext, db
-from web.assistant_display import ACTION_LABELS, CLASSIFICATION_LABELS, INTENT_LABELS, MODE_LABELS, STATE_LABELS
+from web.assistant_display import ACTION_LABELS, CLASSIFICATION_LABELS, INTENT_LABELS, MODE_LABELS, SENDER_ROLE_LABELS, STATE_LABELS
 from web.routes.profile import run
 
 assistant_bp = Blueprint('assistant', __name__)
@@ -22,7 +24,8 @@ DELETE_FLAGS = ('delete_personal_data', 'delete_payment_data', 'delete_identity_
 SETTING_FIELDS = {
     'settings': ('name', 'mode', 'account_id', 'chat_id', 'channel_id', 'consent', 'vision'),
     'dialogue': ('dialogue_enabled', 'dialogue_alias', 'dialogue_persona', 'community_replies', 'image_generation_enabled'),
-    'moderation': ('allow_delete', 'allow_ban', 'scam_detection', *DELETE_FLAGS, 'block_external_links', 'allowed_links'),
+    'moderation': ('allow_delete', 'allow_ban', 'scam_detection', *DELETE_FLAGS, 'block_external_links', 'allowed_links',
+                   'training_admin_username', 'project_name', 'project_aliases', 'project_moderation_action'),
     'advanced': ('fallback_language', 'language_profile', 'custom_language', 'language_instructions', 'glossary',
                  'information', 'semantic_memory', 'reply_confidence', 'moderation_confidence',
                  'vision_confidence', 'ban_confidence', 'chat_cooldown', 'user_cooldown', 'intent_cooldown', 'fact_max_age_hours'),
@@ -67,7 +70,8 @@ def index():
 def locale_fields(agent, data, language, mode, support_router):
     locale = {}
     for key, limit in (('language_profile', 20), ('custom_language', 80), ('language_instructions', 1500),
-                       ('glossary', 4000), ('support_contact', 200), ('support_text', 500), ('privacy_text', 300)):
+                       ('glossary', 4000), ('support_contact', 200), ('support_text', 500), ('privacy_text', 300),
+                       ('manager_verification_text', 500)):
         default = getattr(agent, key, None)
         if default is None:
             default = 'ethiopia' if key == 'language_profile' else 'support@betjam.com' if key == 'support_contact' else ''
@@ -113,6 +117,19 @@ def settings(agent, data, *, section=None):
     flags.update({flag: data.get(flag) == 'on' for flag in DELETE_FLAGS})
     block_external_links = data.get('block_external_links', 'on' if agent.block_external_links else '') == 'on'
     allowed_links = normalize_allowlist(data.get('allowed_links', agent.allowed_links or ''))
+    training_admin = data.get('training_admin_username', agent.training_admin_username or '').strip().removeprefix('@').lower()
+    if training_admin and not re.fullmatch(r'[a-z][a-z0-9_]{3,31}', training_admin, flags=re.ASCII):
+        raise ValueError('Укажите Telegram @username администратора латинскими буквами, цифрами и подчёркиванием')
+    project_name = ' '.join(data.get('project_name', agent.project_name or '').split())
+    project_aliases = data.get('project_aliases', agent.project_aliases or '')
+    aliases = list(dict.fromkeys(line.strip() for line in project_aliases.splitlines() if line.strip()))
+    project_action = data.get('project_moderation_action', agent.project_moderation_action or 'OFF')
+    if len(project_name) > 100 or len(project_aliases) > 1000 or len(aliases) > 20 or any(len(alias) > 100 for alias in aliases):
+        raise ValueError('Название проекта до 100 символов. Можно указать до 20 вариантов названия, всего до 1000 символов')
+    if project_action not in PROJECT_MODERATION_ACTIONS:
+        raise ValueError('Выберите действие для упоминаний других проектов')
+    if project_action != 'OFF' and not project_name:
+        raise ValueError('Укажите название проекта, чтобы включить модерацию упоминаний')
     dialogue_enabled = data.get('dialogue_enabled', 'on' if agent.dialogue_enabled else '') == 'on'
     image_generation = data.get('image_generation_enabled', 'on' if agent.image_generation_enabled else '') == 'on'
     alias = ' '.join(data.get('dialogue_alias', agent.dialogue_alias or '').split())
@@ -157,6 +174,9 @@ def settings(agent, data, *, section=None):
     agent.name, agent.mode, agent.chat_id, agent.channel_id, agent.account_id = name, mode, chat_id, channel_id, account.id
     agent.fallback_language = language
     agent.block_external_links, agent.allowed_links = block_external_links, allowed_links
+    if training_admin != agent.training_admin_username:
+        agent.training_admin_username, agent.training_admin_id = training_admin, None
+    agent.project_name, agent.project_aliases, agent.project_moderation_action = project_name, '\n'.join(aliases), project_action
     agent.dialogue_enabled, agent.dialogue_alias, agent.dialogue_persona = dialogue_enabled, alias, persona
     agent.image_generation_enabled = image_generation
     for key, value in locale.items():
@@ -265,6 +285,7 @@ def edit(agent_id):
     return render_template('assistant_edit.html', agent=agent, modes=MODES, csrf_token=csrf(), tab=tab,
         mode_labels=MODE_LABELS, action_labels=ACTION_LABELS, classification_labels=CLASSIFICATION_LABELS,
         intent_labels=INTENT_LABELS, state_labels=STATE_LABELS,
+        sender_role_labels=SENDER_ROLE_LABELS, protected_sender_roles=PROTECTED_SENDER_ROLES,
         **(review_context(agent.id, query) if tab == 'review' else {}),
         **(example_context(agent) if tab == 'examples' else {}),
         **(training_context(agent, tab) if tab == 'training' else {}),
@@ -290,7 +311,7 @@ def save_support(agent_id):
         if AIDecision.query.filter_by(agent_id=agent.id, state='RUNNING').first():
             raise ValueError('Дождитесь завершения текущего действия')
         enabled = request.form.get('support_router') == 'on'
-        fields = ('support_contact', 'support_text', 'privacy_text')
+        fields = ('support_contact', 'support_text', 'privacy_text', 'manager_verification_text')
         form = {key: request.form[key] for key in fields if key in request.form}
         locale = locale_fields(agent, form, agent.fallback_language, agent.mode, enabled)
         updates = {key: locale[key] for key in fields} | {'support_router': enabled}

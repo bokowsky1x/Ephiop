@@ -196,6 +196,8 @@ class ExampleTests(unittest.TestCase):
         self.agent.dialogue_enabled = True
         self.agent.dialogue_persona = 'Дружелюбный робот'
         self.agent.community_replies = False
+        self.agent.project_name = 'Project A'
+        self.agent.project_aliases = 'Проект А'
         db.session.commit()
         self.add(text='А что ещё умеешь?', reply_context='Шучу после подзарядки.',
                  addressed_to_agent='on', expected_intent='CASUAL_CHAT', expected_policy_state='READY')
@@ -205,6 +207,8 @@ class ExampleTests(unittest.TestCase):
         self.assertEqual(AIReplayRun.query.one().state, 'PASS')
         self.assertTrue(fake.call_args.args[3]['addressed_to_agent'])
         self.assertEqual(fake.call_args.args[3]['dialogue_persona'], 'Дружелюбный робот')
+        self.assertEqual(fake.call_args.args[3]['project']['name'], 'Project A')
+        self.assertEqual(fake.call_args.args[3]['project']['aliases'], ['Проект А'])
         self.assertEqual(self.telegram.sent, [])
 
     def test_replay_requires_api_confirmation_consent_and_key(self):
@@ -375,12 +379,14 @@ class ExampleTests(unittest.TestCase):
                     knowledge_revision=0, prompt_version='old', model='test'))
                 db.session.commit()
                 for column in ('language_profile', 'custom_language', 'language_instructions', 'glossary',
-                               'support_contact', 'support_text', 'privacy_text', 'dialogue_enabled',
-                               'dialogue_alias', 'dialogue_persona', 'block_external_links', 'allowed_links'):
+                               'support_contact', 'support_text', 'manager_verification_text', 'privacy_text', 'dialogue_enabled',
+                               'dialogue_alias', 'dialogue_persona', 'block_external_links', 'allowed_links',
+                               'project_name', 'project_aliases', 'project_moderation_action'):
                     db.session.execute(text(f'ALTER TABLE ai_agents DROP COLUMN {column}'))
                 for table in ('ai_decisions', 'ai_examples'):
                     db.session.execute(text(f'ALTER TABLE {table} DROP COLUMN addressed_to_agent'))
                 db.session.execute(text('ALTER TABLE ai_decisions DROP COLUMN blocked_link'))
+                db.session.execute(text('ALTER TABLE ai_decisions DROP COLUMN sender_role'))
                 db.session.execute(text('ALTER TABLE ai_examples DROP COLUMN test_rule_id'))
                 db.session.execute(text('DROP INDEX uq_ai_moderation_preset'))
                 db.session.execute(text('ALTER TABLE ai_moderation_rules DROP COLUMN preset_key'))
@@ -393,9 +399,11 @@ class ExampleTests(unittest.TestCase):
                     agent = AIAgent.query.one()
                     self.assertEqual(agent.language_profile, 'ethiopia')
                     self.assertEqual(agent.support_contact, 'support@betjam.com')
+                    self.assertEqual(agent.manager_verification_text, '')
                     self.assertFalse(agent.allow_delete)
                     self.assertFalse(agent.dialogue_enabled)
                     self.assertFalse(agent.block_external_links)
+                    self.assertEqual((agent.project_name, agent.project_moderation_action), ('', 'OFF'))
                     self.assertEqual(AIReplayRun.query.one().state, 'ERROR')
                     self.assertFalse(AIExample.query.one().running)
                     self.assertFalse(AIExample.query.one().addressed_to_agent)

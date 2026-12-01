@@ -9,7 +9,7 @@ from ai_engine import (ACTIONS, CLASSIFICATIONS, INTENTS, LANGUAGES, AnalysisErr
                        analysis_resources, analyze, encoded_image, failure_message, redact)
 from ai_knowledge import verified_facts
 from ai_locales import has_language_hint, locale_payload
-from ai_moderation import moderation_rules, rule_payload
+from ai_moderation import moderation_rules, project_payload, rule_payload
 from models import AIAgent, AIDecision, AIExample, AIModerationRule, AIReplayRun, db
 
 EXPECTED_VALUES = dict(language=LANGUAGES, intent=INTENTS, classification=CLASSIFICATIONS,
@@ -78,8 +78,7 @@ def replay_snapshot(app, agent, example):
     instructions, slang = analysis_resources(agent.language_profile)
     locale = locale_payload(agent)
     dialogue = dialogue_payload(agent, example.addressed_to_agent)
-    version = hashlib.sha256(json.dumps(dict(instructions=instructions, slang=slang, locale=locale, dialogue=dialogue),
-                                       sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    project = project_payload(agent, SimpleNamespace(raw_text=example.text))
     agent_values = {column.name: getattr(agent, column.name) for column in AIAgent.__table__.columns}
     facts = verified_facts(agent)
     rules = moderation_rules(agent.id)
@@ -89,13 +88,15 @@ def replay_snapshot(app, agent, example):
             raise ValueError('Правило этого теста удалено. Создайте новый пример')
         if not rule.enabled:
             rules.append(rule_payload(rule))
+    version = hashlib.sha256(json.dumps(dict(instructions=instructions, slang=slang, locale=locale, dialogue=dialogue,
+                                          project=project, rules=rules), sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     hint = has_language_hint(example.text)
     payload = dict(message=example.text,
                    reply_to=dict(text=example.reply_context, is_ai=False) if example.reply_context else None,
                    preferred_language=agent.fallback_language, has_user_language_hint=hint,
                    permissions=dict(allow_delete=agent.allow_delete, allow_ban=agent.allow_ban, support_router=agent.support_router),
                    recent_messages=[], user_history=[], verified_facts=facts, now=datetime.utcnow().isoformat(),
-                   **locale, **dialogue, moderation_rules=rules,
+                   **locale, **dialogue, **project, moderation_rules=rules,
                    approved_examples=approved_examples(agent.id, exclude_id=example.id, message=example.text))
     return dict(agent=agent_values, payload=payload, facts=facts, rules=rules, expected=dict(example.expected),
                 image=example.image, hint=hint, version=version,

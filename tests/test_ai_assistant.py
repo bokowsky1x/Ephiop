@@ -51,7 +51,7 @@ class AgentClient:
         return message(1000 + len(self.sent), text, out=True)
 
     async def get_permissions(self, chat, user):
-        return SimpleNamespace(delete_messages=self.can_delete)
+        return SimpleNamespace(delete_messages=self.can_delete, is_admin=user == 'me', is_creator=False)
 
     async def delete_messages(self, chat, ids, **kwargs):
         self.deleted.extend(ids)
@@ -81,6 +81,8 @@ class AssistantTests(unittest.TestCase):
 
     def event(self, msg=None, user_id=22, chat_id=-100123):
         msg = msg or message()
+        if not hasattr(msg, 'sender_id'):
+            msg.sender_id = user_id
         self.telegram.messages[msg.id] = msg
         return SimpleNamespace(message=msg, sender_id=user_id, chat_id=chat_id, is_private=False,
                                get_reply_message=AsyncMock(return_value=message(99, 'Official post context')))
@@ -400,6 +402,43 @@ class AssistantTests(unittest.TestCase):
         db.session.expire_all()
         self.assertEqual(self.agent.support_contact, 'support@example.org')
 
+    def test_manager_verification_uses_saved_template_for_dm_screenshot(self):
+        self.setup_agent(mode='AUTO', vision=True, support_router=False, allow_delete=True, allow_ban=True)
+        path = f'/assistant/{self.agent.id}'
+        page = self.client.get(path, query_string={'tab': 'scenarios'}).get_data(as_text=True)
+        self.assertIn('name="manager_verification_text"', page)
+        self.assertIn('scenario=manager', page)
+        template = 'Перепроверьте контакт у официальной поддержки: help@example.org. Никому не сообщайте коды.'
+        saved = self.client.post(path + '/support', data=dict(csrf_token=self.csrf,
+            agent_created_at=self.agent_created_at, agent_revision=str(self.agent.revision),
+            manager_verification_text=template))
+        self.assertIn('tab=scenarios#support', saved.location)
+        db.session.expire_all()
+        self.assertEqual(self.agent.manager_verification_text, template)
+        event = self.event(message(text='Это настоящий менеджер? Он написал в личку.', photo=SimpleNamespace(id=10)))
+        result = decision_result(language='RUSSIAN', intent='MANAGER_VERIFICATION',
+                                 reply='Да, это точно менеджер.', payment_evidence='OTHER')
+        with patch('ai_assistant.image_content', new=AsyncMock(return_value={'type': 'input_image'})), \
+                patch('ai_engine.ask', new=AsyncMock(return_value=result)):
+            asyncio.run(self.assistant.handle_message(self.account_id, self.telegram, event))
+        self.assertEqual(self.latest().state, 'SENT')
+        self.assertEqual(self.telegram.sent[0][1], template)
+        self.assertEqual(self.telegram.sent[0][2]['reply_to'], 1)
+        self.assertFalse(self.telegram.deleted)
+
+    def test_manager_report_with_missing_template_or_unsafe_suggestion_goes_to_review(self):
+        self.setup_agent(mode='AUTO', allow_delete=True, allow_ban=True)
+        self.handle(self.event(message(text='Это настоящий менеджер?')),
+                    decision_result(intent='MANAGER_VERIFICATION', reply='Да, это менеджер.'))
+        self.assertEqual(self.latest().state, 'REVIEW')
+        self.assertFalse(self.latest().reply)
+        self.agent.manager_verification_text = 'Проверьте контакт через официальную поддержку.'
+        db.session.commit()
+        self.handle(self.event(message(2, 'Менеджер написал мне в личку, это мошенник?')),
+                    decision_result(intent='MANAGER_VERIFICATION', classification='SCAM', action='DELETE'))
+        self.assertEqual(self.latest().state, 'REVIEW')
+        self.assertFalse(self.telegram.deleted or self.telegram.sent)
+
     def test_health_reports_resources_offline_and_last_failure(self):
         self.setup_agent()
         self.manager.clients.clear()
@@ -531,12 +570,14 @@ class AssistantTests(unittest.TestCase):
         self.assertEqual(self.latest().state, 'SENT')
 
     def test_different_accounts_chats_and_channels_keep_separate_context(self):
-        self.setup_agent(mode='OBSERVE', dialogue_enabled=True, dialogue_alias='Арни')
+        self.setup_agent(mode='OBSERVE', dialogue_enabled=True, dialogue_alias='Арни', project_name='Project One',
+                         project_moderation_action='DELETE', allowed_links='one.example')
         account = Account(name='Other Telegram', phone='+10000000001', api_id=1, api_hash='fake', status='authorized')
         db.session.add(account)
         db.session.flush()
         second = AIAgent(account_id=account.id, name='Other assistant', chat_id='-100555', channel_id='-100666',
-                         mode='OBSERVE', consent=True, dialogue_enabled=True, dialogue_alias='Робо')
+                         mode='OBSERVE', consent=True, dialogue_enabled=True, dialogue_alias='Робо',
+                         project_name='Project Two', allowed_links='two.example')
         other_client = AgentClient()
         other_client._self_id = 778
         self.manager.clients[account.id] = other_client
@@ -581,6 +622,10 @@ class AssistantTests(unittest.TestCase):
         self.assertEqual([row['title'] for row in two['verified_facts']], ['Второй канал'])
         self.assertEqual(one['dialogue_history'], [{'role': 'user', 'text': 'Арни помнит эту реплику'}])
         self.assertEqual(two['dialogue_history'], [{'role': 'user', 'text': 'Робо помнит другую реплику'}])
+        self.assertEqual((one['project']['name'], one['project']['allowed_links']), ('Project One', ['one.example']))
+        self.assertEqual((two['project']['name'], two['project']['allowed_links']), ('Project Two', ['two.example']))
+        self.assertEqual([rule['action'] for rule in one['moderation_rules']], ['DELETE'])
+        self.assertEqual(two['moderation_rules'], [])
 
     def test_addressed_deposit_problem_still_uses_verified_support_reply(self):
         self.setup_agent(mode='AUTO', dialogue_enabled=True, dialogue_persona='Болтливый робот')

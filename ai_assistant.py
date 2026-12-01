@@ -7,6 +7,7 @@ import logging
 from types import SimpleNamespace
 
 from telethon import errors
+from telethon.utils import get_peer_id
 
 from ai_dialogue import (DIALOGUE_PAUSE_SECONDS, SOCIAL_INTENTS, current_username, dialogue_history,
                          dialogue_payload, is_address_ping, is_addressed, is_social_dialogue, ping_result)
@@ -15,7 +16,7 @@ from ai_images import generate_picture, image_notice, image_prompt, reserve_imag
 from ai_knowledge import ingest, telegram_source, verified_facts, archive
 from ai_links import has_blocked_link
 from ai_locales import LANGUAGE_LABELS, NOTICE_LANGUAGES, custom_notice, has_language_hint, locale_payload
-from ai_moderation import matched_rules, moderation_rules
+from ai_moderation import matched_rules, moderation_rules, project_payload, remember_chat_spam, spam_learning_sample
 from ai_queue import MAX_AGE, MAX_ATTEMPTS, retry_delay
 from models import Account, AIAgent, AIDecision, AIFact, AIMessage, AIUserContext, db
 
@@ -23,6 +24,10 @@ INFO_INTENTS = {'INFORMATION', 'POST_DISCUSSION', 'PROMO_INFO_REQUEST', 'BONUS_I
                 'FREE_SPIN_INFO_REQUEST', 'WAGERING_INFO_REQUEST', 'PROMO_CODE_INFO', 'CONTEST_INFO_REQUEST', 'RESULT_INFO_REQUEST'}
 SCAM_INTENTS = {'SCAM', 'FAKE_AGENT', 'FAKE_SUPPORT'}
 SENSITIVE = {'PERSONAL_DATA', 'PAYMENT_DATA', 'IDENTITY_DOCUMENT'}
+MODERATION_ACTIONS = frozenset(('DELETE', 'BAN', 'DELETE_BAN'))
+PROTECTED_SENDER_ROLES = frozenset(('OWNER', 'ADMIN', 'MODERATOR', 'ANONYMOUS_ADMIN', 'OWN_ACCOUNT'))
+STAFF_REVIEW = 'Автор имеет права управления чатом. Действие передано на ручную проверку'
+SPAM_COMMAND = re.compile(r'(?:спам|/?spam)(?:\s*:\s*(.{1,300}))?', re.I)
 FINAL_STATES = {'SENT', 'DELETED', 'BANNED', 'DELETED_BANNED', 'PARTIAL', 'UNCERTAIN', 'RUNNING'}
 logger = logging.getLogger(__name__)
 DELETE_FLAGS = {'PERSONAL_DATA': 'delete_personal_data', 'PAYMENT_DATA': 'delete_payment_data',
@@ -98,6 +103,14 @@ def policy(agent, decision, facts, rules=None):
             return 'REVIEW', 'Изображение требует проверки: Vision отключён'
         if decision.action == 'DELETE' and (not agent.allow_delete or not getattr(agent, DELETE_FLAGS[decision.classification])):
             decision.action = 'WARN'
+    if decision.intent == 'MANAGER_VERIFICATION':
+        decision.reply = ''
+        if decision.action != 'REPLY' or decision.classification != 'SAFE' or decision.confidence < agent.reply_confidence:
+            return 'REVIEW', 'Уточните запрос о проверке менеджера'
+        decision.reply = agent.manager_verification_text
+        if not decision.reply:
+            return 'REVIEW', 'Задайте шаблон проверки менеджера в настройках поддержки'
+        return 'READY', 'Подготовлен ответ из шаблона проверки менеджера'
     if decision.intent in {'HOW_TO_REGISTER', 'GAMBLING_INSTRUCTIONS', 'UNKNOWN'}:
         return 'REVIEW', 'Требуется ответ человека'
     if decision.action in {'HUMAN_REVIEW', 'ESCALATE', 'MODERATE'}:
@@ -173,6 +186,35 @@ class AIAssistant:
         return bool(account and account.is_active and account.status == 'authorized' and client
                     and self.manager.client_connected(client) and agent.consent and agent.mode != 'OFF')
 
+    async def sender_role(self, client, chat_id, message, expected_id):
+        sender = getattr(message, 'sender_id', None)
+        if type(sender) is not int or sender == 0 or str(sender) != expected_id:
+            return 'UNKNOWN'
+        if sender < 0:
+            return 'ANONYMOUS_ADMIN' if sender == chat_id else 'CHANNEL'
+        if any(sender == getattr(account, '_self_id', None) for account in self.manager.clients.values()):
+            return 'OWN_ACCOUNT'
+        try:
+            rights = await asyncio.wait_for(client.get_permissions(chat_id, sender), 10)
+        except Exception:
+            return 'UNKNOWN'
+        is_admin = getattr(rights, 'is_admin', None)
+        is_owner = getattr(rights, 'is_creator', None)
+        if is_owner is True:
+            return 'OWNER'
+        if is_admin is True:
+            moderates = getattr(rights, 'delete_messages', False) or getattr(rights, 'ban_users', False)
+            manages = getattr(rights, 'add_admins', False) or getattr(rights, 'change_info', False)
+            return 'MODERATOR' if moderates and not manages else 'ADMIN'
+        return 'MEMBER' if is_admin is False and is_owner is False else 'UNKNOWN'
+
+    @staticmethod
+    async def training_admin_can_moderate(client, chat_id, user_id):
+        rights = await asyncio.wait_for(client.get_permissions(chat_id, user_id), 10)
+        return bool(getattr(rights, 'is_creator', False) or (
+            getattr(rights, 'is_admin', False) and getattr(rights, 'delete_messages', False)
+            and getattr(rights, 'ban_users', False)))
+
     async def handle_message(self, account_id, client, event):
         if (self.manager.clients.get(account_id) is not client or getattr(event, 'is_private', False)
                 or not getattr(event, 'chat_id', None)):
@@ -188,21 +230,88 @@ class AIAssistant:
                 return True
             agent_id = agent.id
             created_at = agent.created_at
-            decision = self._queue_message(agent, event)
-            if not decision:
-                return True
-            decision_id = decision.id
-        if self.locks[agent_id].locked():
+            message = event.message
+            text = getattr(message, 'raw_text', None) or getattr(message, 'text', '') or ''
+            command = (SPAM_COMMAND.fullmatch(text.strip()) if agent.training_admin_username
+                       and getattr(message, 'reply_to_msg_id', None) and not getattr(message, 'edit_date', None) else None)
+            if command is None:
+                decision = self._queue_message(agent, event)
+                if not decision:
+                    return True
+                decision_id = decision.id
+        if command is None and self.locks[agent_id].locked():
             return True
         async with self.locks[agent_id]:
             with self.manager.app.app_context():
                 agent = db.session.get(AIAgent, agent_id)
                 if not agent or agent.created_at != created_at or not self.account_ready(agent) or agent.account_id != account_id or agent.chat_id != str(event.chat_id):
                     return True
-                decision = db.session.get(AIDecision, decision_id)
-                if decision:
-                    await self._process_analysis(agent, client, decision, event)
+                if command is not None:
+                    await self._moderate_spam_reply(agent, client, event, command.group(1))
+                else:
+                    decision = db.session.get(AIDecision, decision_id)
+                    if decision:
+                        await self._process_analysis(agent, client, decision, event)
         return True
+
+    async def _moderate_spam_reply(self, agent, client, event, explanation):
+        command = event.message
+        author = event.sender_id
+        target_id = command.reply_to_msg_id
+        chat_id = int(agent.chat_id)
+        username, revision = agent.training_admin_username, agent.revision
+        if (not username or agent.mode not in ('AUTO', 'ASSIST') or not (agent.allow_delete and agent.allow_ban)
+                or not agent.chat_id.startswith('-100') or type(author) is not int or author <= 0
+                or getattr(command, 'sender_id', None) != author or agent.training_admin_id not in (None, author)
+                or type(target_id) is not int or target_id <= 0
+                or AIDecision.query.filter_by(agent_id=agent.id, moderation_command_id=command.id).first()):
+            return
+        reply_peer = getattr(getattr(command, 'reply_to', None), 'reply_to_peer_id', None)
+        if reply_peer is not None and get_peer_id(reply_peer) != chat_id:
+            return
+        try:
+            admin = await asyncio.wait_for(client.get_entity('@' + username), 10)
+            if getattr(admin, 'id', None) != author or not await self.training_admin_can_moderate(client, chat_id, author):
+                return
+            target = await asyncio.wait_for(client.get_messages(chat_id, ids=target_id), 10)
+        except (ValueError, OSError, TimeoutError, errors.RPCError):
+            return
+        if not target or target.id != target_id or getattr(target, 'out', False):
+            return
+        sender = getattr(target, 'sender_id', None)
+        if type(sender) is not int or sender <= 0 or sender == author or any(
+                sender == getattr(account, '_self_id', None) for account in self.manager.clients.values()):
+            return
+        db.session.expire_all()
+        if agent.revision != revision or not self.account_ready(agent) or self.manager.clients.get(agent.account_id) is not client:
+            return
+        decision = AIDecision.query.filter_by(agent_id=agent.id, message_id=target_id, fingerprint=fingerprint(target)).first()
+        if decision is None:
+            decision = self._queue_message(agent, SimpleNamespace(message=target, sender_id=sender))
+        if not decision or decision.moderation_command_id is not None or decision.state in (FINAL_STATES - {'SENT'}) | {'ERROR'}:
+            return
+        sample = spam_learning_sample(target, explanation)
+        agent.training_admin_id = author
+        decision.moderation_command_id = command.id
+        decision.user_id, decision.agent_revision = str(sender), revision
+        decision.created_at, decision.next_analysis_at = datetime.utcnow(), None
+        decision.intent, decision.classification = 'COMMUNITY_RULE_VIOLATION', 'RULE_VIOLATION'
+        decision.action, decision.state = 'DELETE_BAN', 'READY'
+        decision.model, decision.reason = 'Команда из Telegram', f'Спам по команде @{username}'
+        decision.confidence, decision.completed_at = 1.0, None
+        decision.reply, decision.fact_ids, decision.rule_ids = '', [], []
+        decision.blocked_link = decision.training_needed = False
+        decision.result = 'Проверяются права и актуальность сообщения'
+        decision_id = decision.id
+        db.session.commit()
+        try:
+            await self._execute(decision_id, training_command=(author, sample))
+        except Exception as exc:
+            db.session.rollback()
+            decision = db.session.get(AIDecision, decision_id)
+            if decision and decision.state == 'READY':
+                decision.state, decision.result = 'REVIEW', failure_message(exc, 'Команда «спам»')
+                db.session.commit()
 
     def _queue_message(self, agent, event):
         message = event.message
@@ -325,6 +434,7 @@ class AIAssistant:
         db.session.commit()
         stage = 'Подготовка анализа'
         blocked_link = False
+        sender_role = ''
         try:
             if event is None:
                 stage = 'Повторное чтение сообщения из Telegram'
@@ -346,8 +456,17 @@ class AIAssistant:
                 db.session.commit()
                 return
             blocked_link = has_blocked_link(agent, message)
+            sender_role = await self.sender_role(client, int(agent.chat_id), message, user_id)
+            db.session.expire_all()
+            if decision.state != 'ANALYZING' or decision.analysis_started_at != started:
+                return
+            if agent.revision != decision.agent_revision:
+                decision.state, decision.result = 'STALE', 'Настройки изменились. Анализ отменён'
+                db.session.commit()
+                return
             if blocked_link and not check_combined_rule:
                 window.pop()
+                decision.sender_role = sender_role
                 self._record_blocked_link(agent, decision, record, 'Проверено локально, без OpenAI')
                 db.session.commit()
                 if decision.state == 'READY':
@@ -409,6 +528,8 @@ class AIAssistant:
                 stage = 'Анализ OpenAI'
                 result = await asyncio.wait_for(analyze(self.manager.app, dict(message=text, reply_to=reply,
                     message_edited=decision.telegram_edit_at is not None,
+                    sender_role=sender_role,
+                    **project_payload(agent, message),
                     preferred_language=preferred_language, has_user_language_hint=language_hint,
                     **locale_payload(agent), **dialogue, image_requested=image_requested,
                     approved_examples=selected['examples'],
@@ -421,6 +542,7 @@ class AIAssistant:
             if decision.state != 'ANALYZING' or decision.analysis_started_at != started:
                 return
             decision.addressed_to_agent = addressed
+            decision.sender_role = sender_role
             if selected is not None:
                 decision.memory_method, decision.memory_example_ids = selected['method'], selected['ids']
             else:
@@ -438,8 +560,11 @@ class AIAssistant:
                 names = [rule['title'] for rule in rules if rule['id'] in decision.rule_ids]
                 if names:
                     decision.reason = redact('Правило: ' + ', '.join(names) + '. ' + decision.reason, 500)
-            decision.training_needed = decision.state == 'REVIEW'
-            decision.reply = redact(decision.reply, 1000) if decision.intent not in SUPPORT_INTENTS | SENSITIVE else decision.reply
+            if decision.sender_role in PROTECTED_SENDER_ROLES and decision.action in MODERATION_ACTIONS:
+                decision.state, decision.result = 'REVIEW', STAFF_REVIEW
+            decision.training_needed = decision.state == 'REVIEW' and decision.result != STAFF_REVIEW
+            if decision.intent not in SUPPORT_INTENTS | SENSITIVE | {'MANAGER_VERIFICATION'}:
+                decision.reply = redact(decision.reply, 1000)
             if decision.intent in SENSITIVE or decision.classification in SENSITIVE:
                 record.text = '[PRIVATE MESSAGE]'
                 decision.embedding, decision.embedding_hash = None, ''
@@ -488,6 +613,8 @@ class AIAssistant:
                     return
             if decision.state not in FINAL_STATES:
                 decision.state, decision.result = 'REVIEW', error
+                if sender_role:
+                    decision.sender_role = sender_role
                 if blocked_link and stage != 'Проверка перед действием в Telegram':
                     record = AIMessage.query.filter_by(agent_id=agent.id, message_id=decision.message_id,
                                                        fingerprint=decision.fingerprint).first()
@@ -508,6 +635,9 @@ class AIAssistant:
         decision.state = 'OBSERVED' if agent.mode == 'OBSERVE' else (
             'READY' if agent.mode == 'AUTO' and agent.allow_delete else 'REVIEW')
         decision.result = result
+        if decision.sender_role in PROTECTED_SENDER_ROLES:
+            decision.state = 'OBSERVED' if agent.mode == 'OBSERVE' else 'REVIEW'
+            decision.result = STAFF_REVIEW
         record.text = '[Сообщение со сторонней ссылкой]'
 
     def cooldown(self, agent, decision, memory):
@@ -541,7 +671,7 @@ class AIAssistant:
                     raise AnalysisError('Решение изменилось. Обновите страницу')
                 return await self._execute(decision_id, manual=True, action=action)
 
-    async def _execute(self, decision_id, manual=False, action=None):
+    async def _execute(self, decision_id, manual=False, action=None, training_command=None):
         decision = db.session.get(AIDecision, decision_id)
         agent = db.session.get(AIAgent, decision.agent_id)
         if decision.state not in ('READY', 'REVIEW'):
@@ -568,9 +698,13 @@ class AIAssistant:
         elif candidate in ('BAN', 'DELETE_BAN'):
             if decision.action != candidate:
                 raise AnalysisError('Нет подготовленного решения о бане')
-            state, reason = policy(agent, decision, facts)
-            if state != 'READY':
-                raise AnalysisError(reason)
+            if training_command is None:
+                state, reason = policy(agent, decision, facts)
+                if state != 'READY':
+                    raise AnalysisError(reason)
+            elif (candidate != 'DELETE_BAN' or decision.moderation_command_id is None
+                  or not (agent.allow_delete and agent.allow_ban) or training_command[0] != agent.training_admin_id):
+                raise AnalysisError('Команда «спам» больше не разрешена')
         elif not agent.allow_delete:
             raise AnalysisError('Удаление сообщений не разрешено в настройках')
         memory = AIUserContext.query.filter_by(agent_id=agent.id, user_id=decision.user_id).first()
@@ -614,23 +748,38 @@ class AIAssistant:
         if candidate in ('BAN', 'DELETE_BAN'):
             if not agent.chat_id.startswith('-100'):
                 raise AnalysisError('Бан доступен только в супергруппе Telegram')
-            sender = getattr(current, 'sender_id', None)
-            owned_ids = {getattr(value, '_self_id', None) for value in self.manager.clients.values()}
-            if type(sender) is not int or sender <= 0 or str(sender) != decision.user_id or sender in owned_ids:
-                raise AnalysisError('Автор не подтверждён либо это канал или собственный аккаунт')
             permissions = await asyncio.wait_for(client.get_permissions(int(agent.chat_id), 'me'), 10)
             if not permissions or not getattr(permissions, 'ban_users', False):
                 raise AnalysisError('У аккаунта нет права блокировать участников')
-            target_permissions = await asyncio.wait_for(client.get_permissions(int(agent.chat_id), sender), 10)
-            if not target_permissions or getattr(target_permissions, 'is_admin', None) is not False or getattr(target_permissions, 'is_creator', None) is not False:
-                raise AnalysisError('Нельзя банить администратора или участника с неподтверждённой ролью')
+        role = None
+        if candidate in MODERATION_ACTIONS:
+            role = await self.sender_role(client, int(agent.chat_id), current, decision.user_id)
+        if training_command is not None:
+            if not await self.training_admin_can_moderate(client, int(agent.chat_id), training_command[0]):
+                raise AnalysisError('У автора команды больше нет прав удаления и бана')
+            current = await asyncio.wait_for(client.get_messages(int(agent.chat_id), ids=decision.message_id), 10)
+            if not current or fingerprint(current) != decision.fingerprint or str(getattr(current, 'sender_id', None)) != decision.user_id:
+                raise AnalysisError('Сообщение изменено или удалено')
         db.session.expire_all()
+        if decision.state not in ('READY', 'REVIEW'):
+            if manual:
+                raise AnalysisError('Решение отменено или настройки изменились')
+            return decision.state
         if not self.account_ready(agent) or agent.revision != decision.agent_revision:
             raise AnalysisError('Настройки изменились. Действие отменено')
         if datetime.utcnow() - decision.created_at > max_age:
             decision.state, decision.result = 'STALE', 'Решение устарело во время проверки Telegram'
             db.session.commit()
             return decision.state
+        if role is not None:
+            decision.sender_role = role
+            if role != 'MEMBER' and (role != 'CHANNEL' or candidate != 'DELETE'):
+                decision.state = 'REVIEW'
+                decision.result = (STAFF_REVIEW if role in PROTECTED_SENDER_ROLES else
+                                   'Для этого действия Telegram должен подтвердить, что автор — участник чата')
+                decision.training_needed = False
+                db.session.commit()
+                return decision.state
         if candidate not in ('DELETE', 'BAN', 'DELETE_BAN') and decision.intent in INFO_INTENTS:
             fresh_ids = {fact['id'] for fact in verified_facts(agent)}
             if decision.knowledge_revision != agent.knowledge_revision or any(value not in fresh_ids for value in decision.fact_ids):
@@ -671,7 +820,8 @@ class AIAssistant:
             return 'RUNNING'
         try:
             if candidate == 'DELETE_BAN':
-                return await self._delete_and_ban(client, agent, decision, max_age)
+                sample = training_command[1] if training_command is not None else None
+                return await self._delete_and_ban(client, agent, decision, max_age, sample)
             if candidate == 'BAN':
                 await asyncio.wait_for(client.edit_permissions(int(agent.chat_id), int(decision.user_id), view_messages=False), 20)
                 decision.state, decision.result = 'BANNED', 'Участник заблокирован по правилу сообщества. Сообщение отдельно не удалялось'
@@ -691,11 +841,18 @@ class AIAssistant:
                         warning_result = '; предупреждение не подтверждено'
                     db.session.commit()
                     current = await asyncio.wait_for(client.get_messages(int(agent.chat_id), ids=decision.message_id), 10)
+                    refreshed_role = await self.sender_role(client, int(agent.chat_id), current, decision.user_id)
                     db.session.expire_all()
                     if not current or fingerprint(current) != decision.fingerprint or not self.account_ready(agent) or agent.revision != decision.agent_revision or datetime.utcnow() - decision.created_at > max_age:
                         decision.state, decision.result = 'PARTIAL', 'Предупреждение обработано; удаление отменено: сообщение или настройки изменились'
                         decision.completed_at = datetime.utcnow()
                         agent.last_error = decision.result
+                        db.session.commit()
+                        return decision.state
+                    decision.sender_role = refreshed_role
+                    if refreshed_role not in ('MEMBER', 'CHANNEL'):
+                        decision.state, decision.result = 'PARTIAL', 'Предупреждение обработано; удаление отменено после повторной проверки роли автора'
+                        decision.completed_at = datetime.utcnow()
                         db.session.commit()
                         return decision.state
                 await asyncio.wait_for(client.delete_messages(int(agent.chat_id), [decision.message_id], revoke=True), 20)
@@ -779,7 +936,7 @@ class AIAssistant:
                 and self.account_ready(agent) and self.manager.clients.get(agent.account_id) is client
                 and datetime.utcnow() - decision.created_at <= MAX_AGE)
 
-    async def _delete_and_ban(self, client, agent, decision, max_age):
+    async def _delete_and_ban(self, client, agent, decision, max_age, training_sample=None):
         decision_id = decision.id
         ban_confirmed, delete_confirmed, in_flight = False, False, None
 
@@ -837,6 +994,8 @@ class AIAssistant:
             delete_confirmed, in_flight = True, None
             decision.delete_status = 'DONE'
             decision.state, decision.result = 'DELETED_BANNED', 'Сообщение удалено; автор заблокирован'
+            if training_sample is not None:
+                decision.result += '; ' + remember_chat_spam(agent.id, training_sample)
             decision.completed_at = datetime.utcnow()
             db.session.commit()
             return decision.state

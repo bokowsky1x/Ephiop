@@ -7,12 +7,14 @@ from unittest.mock import AsyncMock, patch
 
 from sqlalchemy import text
 from telethon import errors
+from telethon.tl.types import MessageEntityTextUrl
 
 import test_ai_assistant as helpers
 import test_ai_training as fixtures
 from ai_assistant import policy
 from ai_engine import analyze
 from ai_examples import evaluate_replay, replay_snapshot
+from ai_moderation import CHAT_SPAM_PRESET, PROJECT_RULE_ID, moderation_rules
 from models import AIAgent, AIDecision, AIExample, AIMessage, AIModerationRule, AIReplayRun, db
 
 
@@ -109,11 +111,11 @@ class CombinedTests(unittest.TestCase):
                 self.assertIn(rule.id, {item['id'] for item in model.call_args.args[1]['moderation_rules']})
                 self.assertEqual(self.latest().state, state, self.latest().result)
         ignored = helpers.decision_result(intent='SIMPLE_REACTION', action='IGNORE', reply='')
-        self.handle(self.event(helpers.message(3, 'Это предупреждение о мошенниках', sender_id=24)), ignored)
+        self.handle(self.event(helpers.message(3, 'Это предупреждение о мошенниках'), user_id=24), ignored)
         self.assertEqual(self.latest().state, 'IGNORED')
-        self.handle(self.event(helpers.message(4, 'https://trusted.example', sender_id=24)), ignored)
+        self.handle(self.event(helpers.message(4, 'https://trusted.example'), user_id=24), ignored)
         self.assertEqual(self.latest().state, 'IGNORED')
-        self.handle(self.event(helpers.message(5, 'https://external.example', sender_id=24)), ignored)
+        self.handle(self.event(helpers.message(5, 'https://external.example'), user_id=24), ignored)
         self.assertEqual(self.latest().state, 'DELETED')
         self.assertTrue(self.latest().blocked_link)
         self.assertEqual(self.telegram.deleted, [1, 2, 5])
@@ -167,6 +169,109 @@ class CombinedTests(unittest.TestCase):
         asyncio.run(self.assistant.execute(row.id, 'DELETE', row.created_at.isoformat()))
         self.assertEqual(self.telegram.operations, ['delete'])
 
+    def test_project_rule_uses_chat_identity_context_and_links_with_selected_action(self):
+        self.active()
+        path = f'/assistant/{self.agent.id}'
+        values = dict(csrf_token=self.csrf, agent_created_at=self.agent_created_at, section='moderation',
+                      allow_delete='on', allow_ban='on', project_name='Project A',
+                      project_aliases=' Проект A \n A Official \n Проект A ', allowed_links='https://official.example')
+        for action in ('DELETE', 'DELETE_BAN'):
+            result = self.client.post(path, data={**values, 'agent_revision': str(self.agent.revision),
+                                                  'project_moderation_action': action})
+            self.assertIn('tab=moderation', result.location)
+            db.session.expire_all()
+            self.assertFalse(self.agent.block_external_links)
+            self.assertEqual(self.agent.project_moderation_action, action)
+            self.assertEqual(moderation_rules(self.agent.id)[0]['action'], action)
+            if action == 'DELETE':
+                ignored = helpers.decision_result(intent='SIMPLE_REACTION', action='IGNORE', reply='')
+                _, model = self.handle(self.event(helpers.message(1, 'Проект A https://official.example')), ignored)
+                payload = model.call_args.args[1]
+                self.assertEqual(payload['project']['aliases'], ['Проект A', 'A Official'])
+                self.assertEqual(payload['current_link_destinations'], [{'destination': 'official.example', 'allowed': True}])
+                self.assertEqual(self.latest().state, 'IGNORED')
+                _, model = self.handle(self.event(helpers.message(2, 'Project B')),
+                    helpers.decision_result(intent='COMMUNITY_RULE_VIOLATION', classification='RULE_VIOLATION',
+                                            action='DELETE', rule_ids=[PROJECT_RULE_ID], reply=''))
+                self.assertEqual(model.call_args.args[1]['recent_messages'][0]['text'], 'Проект A https://official.example')
+                self.assertEqual(self.latest().state, 'DELETED')
+        msg = helpers.message(3, 'Открыть', entities=[MessageEntityTextUrl(0, 7, 'https://competitor.example/go?secret=value')])
+        _, model = self.handle(self.event(msg), helpers.decision_result(intent='COMMUNITY_RULE_VIOLATION',
+            classification='RULE_VIOLATION', action='DELETE_BAN', rule_ids=[PROJECT_RULE_ID], reply=''))
+        self.assertEqual(model.call_args.args[1]['current_link_destinations'], [{'destination': 'competitor.example', 'allowed': False}])
+        self.assertEqual(self.latest().state, 'DELETED_BANNED')
+        self.assertEqual(self.telegram.operations, ['delete', 'ban', 'delete'])
+
+    def training_command(self, number=10, text='Спам', sender=45, target=1):
+        return self.event(helpers.message(number, text, reply_to_msg_id=target), user_id=sender)
+
+    def set_training_admin(self):
+        self.agent.mode, self.agent.allow_delete, self.agent.allow_ban = 'ASSIST', True, True
+        db.session.commit()
+        path = f'/assistant/{self.agent.id}'
+        result = self.client.post(path, data=dict(csrf_token=self.csrf, agent_created_at=self.agent_created_at,
+            agent_revision=str(self.agent.revision), section='moderation', allow_delete='on', allow_ban='on',
+            training_admin_username=' @NightAdmin '))
+        self.assertIn('tab=moderation', result.location)
+        db.session.expire_all()
+        self.assertEqual(self.agent.training_admin_username, 'nightadmin')
+        self.telegram.get_entity = AsyncMock(return_value=SimpleNamespace(id=45))
+
+    def test_admin_spam_reply_enforces_once_and_supplies_rule_to_next_analysis(self):
+        self.set_training_admin()
+        ignored = helpers.decision_result(intent='SIMPLE_REACTION', action='IGNORE', reply='')
+        self.handle(self.event(helpers.message(text='Оплата за задания, обращайтесь @some_scam или https://other.example')), ignored)
+        async def rights(chat, user):
+            if user == 45:
+                return SimpleNamespace(is_admin=True, is_creator=False, delete_messages=True, ban_users=True)
+            return await original_permissions(chat, user)
+
+        original_permissions = self.telegram.get_permissions
+        self.telegram.get_permissions = rights
+        command = self.training_command(text='Spam')
+        with patch('ai_assistant.analyze', new=AsyncMock()) as model:
+            for _ in range(2):
+                asyncio.run(self.manager._handle_ai_event(self.account_id, self.telegram, command))
+            model.assert_not_awaited()
+        db.session.expire_all()
+        self.assertEqual(self.agent.training_admin_id, 45)
+        self.assertEqual(self.telegram.operations, ['ban', 'delete'])
+        self.assertEqual(self.latest().moderation_command_id, 10)
+        self.assertIn('пример спама сохранён', self.latest().result)
+        rule = AIModerationRule.query.filter_by(agent_id=self.agent.id, preset_key=CHAT_SPAM_PRESET).one()
+        self.assertEqual((rule.action, rule.enabled), ('DELETE_BAN', True))
+        self.assertIn('Оплата за задания', rule.example)
+        self.assertNotIn('@some_scam', rule.example)
+        self.assertNotIn('other.example', rule.example)
+        _, model = self.handle(self.event(helpers.message(100, 'Оплата за задания, подробности в личку')), ignored)
+        self.assertEqual(model.call_args.args[1]['moderation_rules'], moderation_rules(self.agent.id))
+        self.assertEqual(model.call_args.args[1]['moderation_rules'][0]['id'], rule.id)
+
+    def test_spam_command_requires_both_matching_account_and_current_rights(self):
+        self.set_training_admin()
+        self.event(helpers.message(text='Предположительный спам'))
+        for sender in (44, 45):
+            self.handle(self.training_command(10 + sender, sender=sender))[1].assert_not_awaited()
+        self.assertIsNone(self.agent.training_admin_id)
+        self.assertEqual(self.telegram.operations, [])
+        self.assertFalse(AIModerationRule.query.count())
+
+    def test_spam_command_partial_action_does_not_teach_model(self):
+        self.set_training_admin()
+        original_permissions = self.telegram.get_permissions
+        async def rights(chat, user):
+            if user == 45:
+                return SimpleNamespace(is_creator=True)
+            return await original_permissions(chat, user)
+
+        self.telegram.get_permissions = rights
+        self.event(helpers.message(photo=SimpleNamespace(id=2), text=''))
+        self.telegram.delete_error = errors.ChatAdminRequiredError(None)
+        self.handle(self.training_command(text='Спам: объявление о платных заданиях'))[1].assert_not_awaited()
+        self.assertEqual(self.latest().state, 'PARTIAL')
+        self.assertEqual(self.telegram.operations, ['ban', 'delete'])
+        self.assertFalse(AIModerationRule.query.count())
+
     def test_both_opt_in_permissions_and_exact_matching_rule_are_required(self):
         rule = self.prepare()
         for delete, ban in ((False, True), (True, False)):
@@ -177,6 +282,21 @@ class CombinedTests(unittest.TestCase):
         for action in ('DELETE', 'BAN'):
             decision = SimpleNamespace(**self.violation(rule, action=action), has_image=False)
             self.assertEqual(policy(self.agent, decision, [])[0], 'REVIEW')
+        self.assertFalse(self.telegram.operations)
+
+    def test_role_changes_during_analysis_are_checked_before_ban_or_delete(self):
+        rule = self.prepare()
+
+        async def analyze(*args):
+            self.assertEqual(args[1]['sender_role'], 'MEMBER')
+            self.telegram.target_admin = True
+            return self.violation(rule)
+
+        with patch('ai_assistant.analyze', new=AsyncMock(side_effect=analyze)):
+            event = self.event(helpers.message(sender_id=22))
+            asyncio.run(self.assistant.handle_message(self.account_id, self.telegram, event))
+        row = self.latest()
+        self.assertEqual((row.sender_role, row.state), ('MODERATOR', 'REVIEW'))
         self.assertFalse(self.telegram.operations)
 
     def test_high_confidence_vision_and_non_sensitive_category_are_required(self):

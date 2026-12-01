@@ -41,6 +41,9 @@ def create_app(telegram_manager=None):
             'dialogue_persona': "TEXT NOT NULL DEFAULT ''",
             'memory_error': "TEXT NOT NULL DEFAULT ''", 'memory_retry_at': 'DATETIME',
             'allow_ban': 'BOOLEAN NOT NULL DEFAULT 0',
+            'training_admin_username': "VARCHAR(32) NOT NULL DEFAULT ''", 'training_admin_id': 'BIGINT',
+            'project_name': "VARCHAR(100) NOT NULL DEFAULT ''", 'project_aliases': "TEXT NOT NULL DEFAULT ''",
+            'project_moderation_action': "VARCHAR(20) NOT NULL DEFAULT 'OFF'",
             'block_external_links': 'BOOLEAN NOT NULL DEFAULT 0',
             'allowed_links': "TEXT NOT NULL DEFAULT ''",
             'ban_confidence': 'FLOAT NOT NULL DEFAULT 0.98',
@@ -50,6 +53,7 @@ def create_app(telegram_manager=None):
             'glossary': "TEXT NOT NULL DEFAULT ''",
             'support_contact': "VARCHAR(200) NOT NULL DEFAULT 'support@betjam.com'",
             'support_text': "TEXT NOT NULL DEFAULT ''",
+            'manager_verification_text': "TEXT NOT NULL DEFAULT ''",
             'privacy_text': "TEXT NOT NULL DEFAULT ''",
         }.items():
             if name not in agent_columns:
@@ -61,6 +65,8 @@ def create_app(telegram_manager=None):
             'analysis_attempts': 'INTEGER NOT NULL DEFAULT 0',
             'next_analysis_at': 'DATETIME', 'analysis_started_at': 'DATETIME',
             'telegram_edit_at': 'DATETIME',
+            'sender_role': "VARCHAR(20) NOT NULL DEFAULT ''",
+            'moderation_command_id': 'INTEGER',
             'has_reply': 'BOOLEAN NOT NULL DEFAULT 1',
             'addressed_to_agent': 'BOOLEAN NOT NULL DEFAULT 0',
             'blocked_link': 'BOOLEAN NOT NULL DEFAULT 0',
