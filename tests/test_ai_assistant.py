@@ -342,26 +342,46 @@ class AssistantTests(unittest.TestCase):
         self.assertIn('Текст скрыт для защиты личных данных', review)
         self.assertNotIn('[PRIVATE MESSAGE]', review)
 
-    def test_partial_settings_preserve_other_sections_and_require_auto_confirmation(self):
+    def test_advanced_settings_preserve_other_sections_without_auto_confirmation(self):
         self.setup_agent(mode='AUTO', vision=True, allow_ban=True, support_router=True,
                          support_contact='support@example.org')
         path = f'/assistant/{self.agent.id}'
         revision = self.agent.revision
         fields = dict(csrf_token=self.csrf, section='advanced', agent_created_at=self.agent_created_at,
                       agent_revision=str(revision), reply_confidence='0.82', mode='OFF', support_router='')
-        self.assertEqual(self.client.post(path, data=fields).status_code, 200)
-        db.session.expire_all()
-        self.assertEqual(self.agent.revision, revision)
-        saved = self.client.post(path, data={**fields, 'auto_confirm': 'on'})
+        page = self.client.get(path, query_string={'tab': 'advanced'}).get_data(as_text=True)
+        self.assertNotIn('name="auto_confirm"', page)
+        saved = self.client.post(path, data=fields)
         self.assertIn('tab=advanced', saved.location)
         db.session.expire_all()
         self.assertEqual(self.agent.reply_confidence, 0.82)
         self.assertEqual(self.agent.mode, 'AUTO')
         self.assertEqual(self.agent.support_contact, 'support@example.org')
         self.assertTrue(self.agent.vision and self.agent.allow_ban and self.agent.support_router)
-        self.assertEqual(self.client.post(path, data={**fields, 'auto_confirm': 'on'}).status_code, 200)
+        self.assertEqual(self.client.post(path, data=fields).status_code, 200)
         db.session.expire_all()
         self.assertEqual(self.agent.revision, revision + 1)
+
+    def test_connection_requires_auto_confirmation_and_shows_saved_mode(self):
+        self.setup_agent()
+        path = f'/assistant/{self.agent.id}'
+        checked = r'name="auto_confirm"[^>]*\bchecked\b'
+        page = self.client.get(path, query_string={'tab': 'settings'}).get_data(as_text=True)
+        self.assertIn('name="auto_confirm"', page)
+        self.assertNotRegex(page, checked)
+        fields = dict(csrf_token=self.csrf, section='settings', agent_created_at=self.agent_created_at,
+                      agent_revision=str(self.agent.revision), mode='AUTO', consent='on')
+        attempt = self.client.post(path, data=fields)
+        self.assertIn('Подтвердите автоматические действия', attempt.get_data(as_text=True))
+        db.session.expire_all()
+        self.assertEqual(self.agent.mode, 'OBSERVE')
+        saved = self.client.post(path, data={**fields, 'auto_confirm': 'on'}, follow_redirects=True)
+        self.assertRegex(saved.get_data(as_text=True), checked)
+        db.session.expire_all()
+        self.assertEqual(self.agent.mode, 'AUTO')
+        self.client.post(f'{path}/stop', data={'csrf_token': self.csrf})
+        page = self.client.get(path, query_string={'tab': 'settings'}).get_data(as_text=True)
+        self.assertNotRegex(page, checked)
 
     def test_support_form_validates_revision_and_preserves_other_settings(self):
         self.setup_agent(vision=True, allow_ban=True)
@@ -490,6 +510,78 @@ class AssistantTests(unittest.TestCase):
         self.assertEqual(self.latest().state, 'IGNORED')
         self.assertEqual(len(self.telegram.sent), 2)
 
+    def test_alias_ping_is_answered_without_ai_and_question_without_comma_is_addressed(self):
+        import time
+
+        self.setup_agent(mode='AUTO', community_replies=False, dialogue_enabled=True,
+                         dialogue_alias='Арни', fallback_language='RUSSIAN')
+        self.assistant.analysis_times[self.agent.id].extend([time.monotonic()] * 12)
+        _, analyze = self.handle(self.event(message(1, 'Арни!')))
+        analyze.assert_not_awaited()
+        self.assertEqual(self.latest().state, 'SENT')
+        self.assertTrue(self.latest().addressed_to_agent)
+        self.assertEqual(self.telegram.sent[0][2]['reply_to'], 1)
+        self.assistant.analysis_times[self.agent.id].clear()
+        self.agent.last_reply_at = datetime.utcnow() - timedelta(seconds=6)
+        db.session.commit()
+        _, analyze = self.handle(self.event(message(2, 'арни ты тут?')),
+                                 decision_result(language='RUSSIAN', intent='CASUAL_CHAT', reply='Тут!'))
+        self.assertTrue(analyze.call_args.args[1]['addressed_to_agent'])
+        self.assertEqual(analyze.call_args.args[1]['dialogue_name'], 'Арни')
+        self.assertEqual(self.latest().state, 'SENT')
+
+    def test_different_accounts_chats_and_channels_keep_separate_context(self):
+        self.setup_agent(mode='OBSERVE', dialogue_enabled=True, dialogue_alias='Арни')
+        account = Account(name='Other Telegram', phone='+10000000001', api_id=1, api_hash='fake', status='authorized')
+        db.session.add(account)
+        db.session.flush()
+        second = AIAgent(account_id=account.id, name='Other assistant', chat_id='-100555', channel_id='-100666',
+                         mode='OBSERVE', consent=True, dialogue_enabled=True, dialogue_alias='Робо')
+        other_client = AgentClient()
+        other_client._self_id = 778
+        self.manager.clients[account.id] = other_client
+        db.session.add(second)
+        db.session.flush()
+        for agent, text in ((self.agent, 'Арни помнит эту реплику'), (second, 'Робо помнит другую реплику')):
+            db.session.add(AIMessage(agent_id=agent.id, message_id=1, user_id='22', fingerprint='prior', text=text))
+        db.session.commit()
+
+        async def import_posts():
+            first_post = SimpleNamespace(chat_id=-100456, message=message(7, 'Первый канал'))
+            second_post = SimpleNamespace(chat_id=-100666, message=message(7, 'Второй канал'))
+            self.assertFalse(await self.assistant.handle_channel_post(self.account_id, self.telegram, second_post))
+            self.assertFalse(await self.assistant.handle_channel_post(account.id, self.telegram, second_post))
+            self.assertTrue(await self.assistant.handle_channel_post(self.account_id, self.telegram, first_post))
+            self.assertTrue(await self.assistant.handle_channel_post(account.id, other_client, second_post))
+
+        async def parse_source(app, text):
+            return dict(title=text, summary=text, code='', status='ACTIVE', end_at=None)
+
+        with patch('ai_knowledge.parse_source', side_effect=parse_source):
+            asyncio.run(import_posts())
+        assert_facts = AIFact.query.order_by(AIFact.agent_id).all()
+        self.assertEqual([(fact.agent_id, fact.title) for fact in assert_facts],
+                         [(self.agent.id, 'Первый канал'), (second.id, 'Второй канал')])
+        for fact in assert_facts:
+            fact.approved, fact.verified_at = True, datetime.utcnow()
+        db.session.commit()
+
+        async def dialogue_in_each_chat():
+            one = self.event(message(12, 'Арни что нового?'))
+            two = SimpleNamespace(message=message(12, 'Робо что нового?'), sender_id=22, chat_id=-100555, is_private=False)
+            self.assertFalse(await self.assistant.handle_message(self.account_id, self.telegram, two))
+            self.assertFalse(await self.assistant.handle_message(account.id, self.telegram, two))
+            self.assertTrue(await self.assistant.handle_message(self.account_id, self.telegram, one))
+            self.assertTrue(await self.assistant.handle_message(account.id, other_client, two))
+
+        with patch('ai_assistant.analyze', new=AsyncMock(return_value=decision_result(intent='CASUAL_CHAT'))) as analyze:
+            asyncio.run(dialogue_in_each_chat())
+        one, two = [args.args[1] for args in analyze.await_args_list]
+        self.assertEqual([row['title'] for row in one['verified_facts']], ['Первый канал'])
+        self.assertEqual([row['title'] for row in two['verified_facts']], ['Второй канал'])
+        self.assertEqual(one['dialogue_history'], [{'role': 'user', 'text': 'Арни помнит эту реплику'}])
+        self.assertEqual(two['dialogue_history'], [{'role': 'user', 'text': 'Робо помнит другую реплику'}])
+
     def test_addressed_deposit_problem_still_uses_verified_support_reply(self):
         self.setup_agent(mode='AUTO', dialogue_enabled=True, dialogue_persona='Болтливый робот')
         _, ai = self.handle(self.event(message(1, 'Депозит не пришёл', mentioned=True)),
@@ -499,11 +591,12 @@ class AssistantTests(unittest.TestCase):
         self.assertNotIn('approved', self.telegram.sent[0][1])
 
     def test_dialogue_settings_are_separate_and_saved(self):
-        self.setup_agent(vision=True, allow_ban=True)
+        self.setup_agent(mode='AUTO', vision=True, allow_ban=True, fallback_language='RUSSIAN')
         path = f'/assistant/{self.agent.id}'
         page = self.client.get(path, query_string={'tab': 'dialogue'}).get_data(as_text=True)
         self.assertIn('Характер', page)
         self.assertIn('scenario=dialogue', page)
+        self.assertNotIn('name="auto_confirm"', page)
         fields = dict(csrf_token=self.csrf, section='dialogue', agent_created_at=self.agent_created_at,
                       agent_revision=str(self.agent.revision), dialogue_enabled='on',
                       dialogue_alias='  Бендер  ', dialogue_persona='Спокойный и остроумный')
@@ -512,7 +605,12 @@ class AssistantTests(unittest.TestCase):
         self.assertTrue(self.agent.dialogue_enabled and self.agent.vision and self.agent.allow_ban)
         self.assertEqual(self.agent.dialogue_alias, 'Бендер')
         self.assertEqual(self.agent.dialogue_persona, 'Спокойный и остроумный')
+        self.assertEqual(self.agent.mode, 'AUTO')
         self.assertFalse(self.agent.community_replies)
+        _, analyze = self.handle(self.event(message(1, 'Бендер!')))
+        analyze.assert_not_awaited()
+        self.assertEqual(self.latest().state, 'SENT')
+        self.assertEqual(self.telegram.sent[0][2]['reply_to'], 1)
 
     def test_support_never_invents_transaction_status(self):
         self.setup_agent(mode='AUTO')
@@ -600,6 +698,36 @@ class AssistantTests(unittest.TestCase):
         self.assertFalse(self.telegram.deleted)
         self.assertFalse(self.telegram.sent)
 
+    def test_image_payment_evidence_prevents_support_replies_to_game_results(self):
+        self.setup_agent(mode='AUTO', vision=True, allow_delete=True)
+        cases = (
+            ('GAME_RESULT', 'PAYMENT_DATA', 'PAYMENT_DATA', 'WARN', 'IGNORED'),
+            ('GAME_RESULT', 'WITHDRAWAL_PROBLEM', 'SAFE', 'REPLY', 'IGNORED'),
+            ('UNCLEAR', 'PAYMENT_DATA', 'PAYMENT_DATA', 'DELETE', 'REVIEW'),
+            ('MESSAGE_TEXT', 'DEPOSIT_PROBLEM', 'SAFE', 'REPLY', 'REVIEW'),
+        )
+        for message_id, (evidence, intent, classification, action, state) in enumerate(cases, 1):
+            with self.subTest(evidence=evidence, intent=intent):
+                result = decision_result(payment_evidence=evidence, intent=intent, classification=classification,
+                                         action=action, confidence=0.99)
+                event = self.event(message(message_id, '#охота', photo=SimpleNamespace(id=message_id)))
+                with patch('ai_assistant.image_content', new=AsyncMock(return_value={'type': 'input_image'})), \
+                        patch('ai_engine.ask', new=AsyncMock(return_value=result)):
+                    asyncio.run(self.assistant.handle_message(self.account_id, self.telegram, event))
+                self.assertEqual(self.latest().state, state)
+        self.assertFalse(self.telegram.sent)
+        self.assertFalse(self.telegram.deleted)
+
+    def test_explicit_payment_problem_in_caption_can_still_get_support(self):
+        self.setup_agent(mode='AUTO', vision=True, support_router=True)
+        result = decision_result(payment_evidence='MESSAGE_TEXT', intent='DEPOSIT_PROBLEM')
+        event = self.event(message(text='My deposit has not arrived', photo=SimpleNamespace(id=1)))
+        with patch('ai_assistant.image_content', new=AsyncMock(return_value={'type': 'input_image'})), \
+                patch('ai_engine.ask', new=AsyncMock(return_value=result)):
+            asyncio.run(self.assistant.handle_message(self.account_id, self.telegram, event))
+        self.assertEqual(self.latest().state, 'SENT')
+        self.assertIn('support@betjam.com', self.telegram.sent[0][1])
+
     def test_image_failure_reports_stage_without_echoing_private_error(self):
         self.setup_agent(mode='AUTO', vision=True)
         with patch('ai_assistant.image_content', new=AsyncMock(side_effect=RuntimeError('PRIVATE_RECEIPT_SECRET'))):
@@ -630,7 +758,7 @@ class AssistantTests(unittest.TestCase):
             progress_callback(len(image.getvalue()), len(image.getvalue()))
         self.telegram.download_media = download
         response = SimpleNamespace(status='completed', output_text=json.dumps(decision_result(
-            intent='PAYMENT_DATA', classification='PAYMENT_DATA', action='WARN', reply='')))
+            intent='PAYMENT_DATA', classification='PAYMENT_DATA', action='WARN', reply='', payment_evidence='PAYMENT_RECORD')))
         api, context = AssistantEngineTests().api_client(response)
         with patch('ai_engine.AsyncOpenAI', return_value=context):
             asyncio.run(self.assistant.handle_message(self.account_id, self.telegram, self.event(message(text='', photo=SimpleNamespace(id=1)))))
@@ -641,6 +769,7 @@ class AssistantTests(unittest.TestCase):
         self.assertFalse(self.telegram.deleted)
         request = api.responses.create.call_args.kwargs
         self.assertEqual(request['input'][0]['content'][1]['detail'], 'high')
+        self.assertIn('payment_evidence', request['text']['format']['schema']['required'])
 
     def test_low_confidence_or_no_permissions_does_not_delete(self):
         self.setup_agent(mode='AUTO', allow_delete=True)
@@ -952,7 +1081,7 @@ class AssistantEngineTests(unittest.TestCase):
         return api, context
 
     def test_responses_request_contains_image_and_model_compatible_reasoning(self):
-        response = SimpleNamespace(status='completed', output_text=json.dumps(decision_result()))
+        response = SimpleNamespace(status='completed', output_text=json.dumps(decision_result(payment_evidence='OTHER')))
         for model, effort in (('gpt-6-luna', 'none'), ('gpt-6-astra', 'low'), ('gpt-6.1-sol', 'low')):
             api, context = self.api_client(response)
             app = SimpleNamespace(config={'OPENAI_API_KEY': 'test-no-network', 'OPENAI_MODEL': model})

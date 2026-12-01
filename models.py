@@ -288,6 +288,8 @@ class AIAgent(db.Model):
     scam_detection = db.Column(db.Boolean, default=True, nullable=False)
     allow_delete = db.Column(db.Boolean, default=False, nullable=False)
     allow_ban = db.Column(db.Boolean, default=False, nullable=False)
+    block_external_links = db.Column(db.Boolean, default=False, nullable=False)
+    allowed_links = db.Column(db.Text, default='', nullable=False)
     ban_confidence = db.Column(db.Float, default=0.98, nullable=False)
     delete_personal_data = db.Column(db.Boolean, default=True, nullable=False)
     delete_payment_data = db.Column(db.Boolean, default=True, nullable=False)
@@ -394,6 +396,7 @@ class AIDecision(db.Model):
     has_image = db.Column(db.Boolean, default=False)
     has_reply = db.Column(db.Boolean, default=False, nullable=False)
     addressed_to_agent = db.Column(db.Boolean, default=False, nullable=False)
+    blocked_link = db.Column(db.Boolean, default=False, nullable=False)
     embedding = db.Column(db.JSON)
     embedding_hash = db.Column(db.String(64), default='')
     memory_method = db.Column(db.String(20), default='words', nullable=False)
@@ -406,6 +409,7 @@ class AIDecision(db.Model):
     analysis_attempts = db.Column(db.Integer, default=0, nullable=False)
     next_analysis_at = db.Column(db.DateTime, index=True)
     analysis_started_at = db.Column(db.DateTime)
+    telegram_edit_at = db.Column(db.DateTime)
     created_at = db.Column(db.DateTime, default=datetime.utcnow, index=True)
     completed_at = db.Column(db.DateTime)
 
@@ -427,6 +431,7 @@ class AIExample(db.Model):
     kind = db.Column(db.String(20), default='test', nullable=False)
     approved = db.Column(db.Boolean, default=False, nullable=False)
     source_decision_id = db.Column(db.Integer)
+    test_rule_id = db.Column(db.Integer)
     running = db.Column(db.Boolean, default=False, nullable=False)
     created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
     runs = db.relationship('AIReplayRun', cascade='all, delete-orphan', order_by='AIReplayRun.id.desc()')
@@ -434,6 +439,7 @@ class AIExample(db.Model):
 
 class AIModerationRule(db.Model):
     __tablename__ = 'ai_moderation_rules'
+    __table_args__ = (db.Index('uq_ai_moderation_preset', 'agent_id', 'preset_key', unique=True),)
     id = db.Column(db.Integer, primary_key=True)
     agent_id = db.Column(db.Integer, db.ForeignKey('ai_agents.id'), nullable=False, index=True)
     title = db.Column(db.String(100), nullable=False)
@@ -441,6 +447,7 @@ class AIModerationRule(db.Model):
     guidance = db.Column(db.Text, nullable=False)
     action = db.Column(db.String(20), nullable=False)
     enabled = db.Column(db.Boolean, default=False, nullable=False)
+    preset_key = db.Column(db.String(30))
     created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
 
 

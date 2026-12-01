@@ -9,8 +9,8 @@ from ai_engine import (ACTIONS, CLASSIFICATIONS, INTENTS, LANGUAGES, AnalysisErr
                        analysis_resources, analyze, encoded_image, failure_message, redact)
 from ai_knowledge import verified_facts
 from ai_locales import has_language_hint, locale_payload
-from ai_moderation import moderation_rules
-from models import AIAgent, AIDecision, AIExample, AIReplayRun, db
+from ai_moderation import moderation_rules, rule_payload
+from models import AIAgent, AIDecision, AIExample, AIModerationRule, AIReplayRun, db
 
 EXPECTED_VALUES = dict(language=LANGUAGES, intent=INTENTS, classification=CLASSIFICATIONS,
                        action=ACTIONS, policy_state=('READY', 'REVIEW', 'IGNORED'))
@@ -83,6 +83,12 @@ def replay_snapshot(app, agent, example):
     agent_values = {column.name: getattr(agent, column.name) for column in AIAgent.__table__.columns}
     facts = verified_facts(agent)
     rules = moderation_rules(agent.id)
+    if example.test_rule_id is not None:
+        rule = AIModerationRule.query.filter_by(agent_id=agent.id, id=example.test_rule_id).first()
+        if rule is None:
+            raise ValueError('Правило этого теста удалено. Создайте новый пример')
+        if not rule.enabled:
+            rules.append(rule_payload(rule))
     hint = has_language_hint(example.text)
     payload = dict(message=example.text,
                    reply_to=dict(text=example.reply_context, is_ai=False) if example.reply_context else None,

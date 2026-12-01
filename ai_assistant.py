@@ -9,10 +9,11 @@ from types import SimpleNamespace
 from telethon import errors
 
 from ai_dialogue import (DIALOGUE_PAUSE_SECONDS, SOCIAL_INTENTS, current_username, dialogue_history,
-                         dialogue_payload, is_addressed, is_social_dialogue)
-from ai_engine import AnalysisError, analyze, failure_message, fingerprint, image_content, redact
+                         dialogue_payload, is_address_ping, is_addressed, is_social_dialogue, ping_result)
+from ai_engine import SUPPORT_INTENTS, AnalysisError, analyze, failure_message, fingerprint, image_content, redact
 from ai_images import generate_picture, image_notice, image_prompt, reserve_image
 from ai_knowledge import ingest, telegram_source, verified_facts, archive
+from ai_links import has_blocked_link
 from ai_locales import LANGUAGE_LABELS, NOTICE_LANGUAGES, custom_notice, has_language_hint, locale_payload
 from ai_moderation import matched_rules, moderation_rules
 from ai_queue import MAX_AGE, MAX_ATTEMPTS, retry_delay
@@ -20,7 +21,6 @@ from models import Account, AIAgent, AIDecision, AIFact, AIMessage, AIUserContex
 
 INFO_INTENTS = {'INFORMATION', 'POST_DISCUSSION', 'PROMO_INFO_REQUEST', 'BONUS_INFO_REQUEST',
                 'FREE_SPIN_INFO_REQUEST', 'WAGERING_INFO_REQUEST', 'PROMO_CODE_INFO', 'CONTEST_INFO_REQUEST', 'RESULT_INFO_REQUEST'}
-SUPPORT_INTENTS = {'DEPOSIT_PROBLEM', 'WITHDRAWAL_PROBLEM', 'BALANCE_PROBLEM', 'ACCOUNT_PROBLEM', 'SUPPORT_REQUEST', 'TECHNICAL_PROBLEM'}
 SCAM_INTENTS = {'SCAM', 'FAKE_AGENT', 'FAKE_SUPPORT'}
 SENSITIVE = {'PERSONAL_DATA', 'PAYMENT_DATA', 'IDENTITY_DOCUMENT'}
 FINAL_STATES = {'SENT', 'DELETED', 'BANNED', 'DELETED_BANNED', 'PARTIAL', 'UNCERTAIN', 'RUNNING'}
@@ -174,7 +174,8 @@ class AIAssistant:
                     and self.manager.client_connected(client) and agent.consent and agent.mode != 'OFF')
 
     async def handle_message(self, account_id, client, event):
-        if getattr(event, 'is_private', False) or not getattr(event, 'chat_id', None):
+        if (self.manager.clients.get(account_id) is not client or getattr(event, 'is_private', False)
+                or not getattr(event, 'chat_id', None)):
             return False
         with self.manager.app.app_context():
             agent = AIAgent.query.filter_by(account_id=account_id, chat_id=str(event.chat_id)).first()
@@ -206,8 +207,14 @@ class AIAssistant:
     def _queue_message(self, agent, event):
         message = event.message
         digest = fingerprint(message)
-        previous = AIDecision.query.filter_by(agent_id=agent.id, message_id=message.id, fingerprint=digest).first()
-        if previous:
+        previous = AIDecision.query.filter_by(agent_id=agent.id, message_id=message.id)
+        if previous.filter_by(fingerprint=digest).first():
+            return
+        edited_at = getattr(message, 'edit_date', None)
+        if edited_at is not None:
+            edited_at = edited_at.replace(tzinfo=None)
+        last_edit = previous.with_entities(db.func.max(AIDecision.telegram_edit_at)).scalar()
+        if last_edit is not None and (edited_at is None or edited_at < last_edit):
             return
         text = redact(getattr(message, 'raw_text', None) or getattr(message, 'text', ''), 4000)
         has_image = bool(getattr(message, 'photo', None) or (
@@ -221,6 +228,7 @@ class AIAssistant:
         decision = AIDecision(agent_id=agent.id, message_id=message.id, user_id=user_id, fingerprint=digest,
                               agent_revision=agent.revision, knowledge_revision=agent.knowledge_revision,
                               has_image=has_image, has_reply=bool(getattr(message, 'reply_to_msg_id', None)),
+                              telegram_edit_at=edited_at,
                               model=self.manager.app.config.get('OPENAI_MODEL', ''),
                               state='QUEUED', next_analysis_at=datetime.utcnow(), result='Ожидает анализа')
         db.session.add(decision)
@@ -256,7 +264,8 @@ class AIAssistant:
             with self.manager.app.app_context():
                 agent = db.session.get(AIAgent, agent_id)
                 decision = AIDecision.query.filter_by(agent_id=agent_id, state='QUEUED').filter(
-                    AIDecision.next_analysis_at <= datetime.utcnow()).order_by(AIDecision.id).first()
+                    AIDecision.next_analysis_at <= datetime.utcnow()).order_by(
+                        AIDecision.telegram_edit_at.is_not(None).desc(), AIDecision.id).first()
                 if agent and decision:
                     await self._process_analysis(agent, self.manager.clients.get(agent.account_id), decision)
 
@@ -278,6 +287,9 @@ class AIAssistant:
             db.session.commit()
             return
         clock = time.monotonic()
+        rules = moderation_rules(agent.id)
+        check_combined_rule = (agent.allow_delete and agent.allow_ban and (agent.vision or not decision.has_image)
+                               and any(rule['action'] == 'DELETE_BAN' for rule in rules))
         if agent.id not in self.analysis_times:
             recent = AIDecision.query.filter_by(agent_id=agent.id).filter(
                 AIDecision.analysis_started_at >= now - timedelta(seconds=60)).order_by(AIDecision.analysis_started_at).all()
@@ -287,10 +299,18 @@ class AIAssistant:
         while window and window[0] <= clock - 60:
             window.popleft()
         if len(window) >= 12:
-            decision.next_analysis_at = now + timedelta(seconds=max(1, 60 - (clock - window[0])))
-            decision.result = 'Лимит 12 анализов в минуту; сообщение остаётся в очереди'
-            db.session.commit()
-            return
+            local_check = False
+            if event is not None:
+                message = event.message
+                text = getattr(message, 'raw_text', None) or getattr(message, 'text', '') or ''
+                local_check = ((not check_combined_rule and has_blocked_link(agent, message)) or
+                               (agent.dialogue_enabled and not decision.has_image
+                                and not decision.has_reply and is_address_ping(agent, text)))
+            if not local_check:
+                decision.next_analysis_at = now + timedelta(seconds=max(1, 60 - (clock - window[0])))
+                decision.result = 'Лимит 12 анализов в минуту; сообщение остаётся в очереди'
+                db.session.commit()
+                return
         started = now
         claimed = AIDecision.query.filter_by(id=decision.id, state='QUEUED', agent_revision=agent.revision).filter(
             AIDecision.agent.has(db.and_(AIAgent.revision == decision.agent_revision, AIAgent.consent == True, AIAgent.mode != 'OFF'))).update(
@@ -304,6 +324,7 @@ class AIAssistant:
         decision.model = self.manager.app.config.get('OPENAI_MODEL', '')
         db.session.commit()
         stage = 'Подготовка анализа'
+        blocked_link = False
         try:
             if event is None:
                 stage = 'Повторное чтение сообщения из Telegram'
@@ -323,6 +344,15 @@ class AIAssistant:
             if not record or record.fingerprint != decision.fingerprint:
                 decision.state, decision.result = 'STALE', 'Исходное сообщение заменено или удалено'
                 db.session.commit()
+                return
+            blocked_link = has_blocked_link(agent, message)
+            if blocked_link and not check_combined_rule:
+                window.pop()
+                self._record_blocked_link(agent, decision, record, 'Проверено локально, без OpenAI')
+                db.session.commit()
+                if decision.state == 'READY':
+                    stage = 'Проверка перед действием в Telegram'
+                    await self._execute(decision.id)
                 return
             image = None
             if has_image:
@@ -357,40 +387,57 @@ class AIAssistant:
             language_hint = has_language_hint(text)
             if has_image and not language_hint:
                 preferred_language = agent.fallback_language
-            history = AIMessage.query.filter_by(agent_id=agent.id).filter(AIMessage.message_id != message.id).order_by(AIMessage.created_at.desc()).limit(20).all()
-            user_history = AIMessage.query.filter_by(agent_id=agent.id, user_id=user_id, is_ai=False).filter(AIMessage.message_id != message.id).order_by(AIMessage.created_at.desc()).limit(5).all()
-            stage = 'Поиск пояснений'
-            from ai_memory import select_memory
-            selected = await select_memory(self.manager.app, agent, text, decision=decision)
-            db.session.expire_all()
-            if decision.state != 'ANALYZING' or decision.analysis_started_at != started:
-                return
-            if agent.revision != decision.agent_revision or agent.mode == 'OFF' or not agent.consent:
-                decision.state, decision.result = 'STALE', 'Настройки изменились. Анализ отменён'
-                db.session.commit()
-                return
-            decision.memory_method, decision.memory_example_ids = selected['method'], selected['ids']
-            stage = 'Анализ OpenAI'
-            result = await asyncio.wait_for(analyze(self.manager.app, dict(message=text, reply_to=reply,
-                preferred_language=preferred_language, has_user_language_hint=language_hint,
-                **locale_payload(agent), **dialogue, image_requested=image_requested,
-                approved_examples=selected['examples'],
-                moderation_rules=moderation_rules(agent.id),
-                permissions=dict(allow_delete=agent.allow_delete, allow_ban=agent.allow_ban, support_router=agent.support_router),
-                recent_messages=[dict(text=row.text, is_ai=row.is_ai) for row in reversed(history)],
-                user_history=[row.text for row in reversed(user_history)], verified_facts=facts,
-                now=datetime.utcnow().isoformat()), image), 90)
+            standalone = (addressed and not has_image and not getattr(message, 'reply_to_msg_id', None)
+                          and is_address_ping(agent, text, username))
+            selected = None
+            if standalone:
+                window.pop()
+                result = ping_result(preferred_language)
+            else:
+                history = AIMessage.query.filter_by(agent_id=agent.id).filter(AIMessage.message_id != message.id).order_by(AIMessage.created_at.desc()).limit(20).all()
+                user_history = AIMessage.query.filter_by(agent_id=agent.id, user_id=user_id, is_ai=False).filter(AIMessage.message_id != message.id).order_by(AIMessage.created_at.desc()).limit(5).all()
+                stage = 'Поиск пояснений'
+                from ai_memory import select_memory
+                selected = await select_memory(self.manager.app, agent, text, decision=decision)
+                db.session.expire_all()
+                if decision.state != 'ANALYZING' or decision.analysis_started_at != started:
+                    return
+                if agent.revision != decision.agent_revision or agent.mode == 'OFF' or not agent.consent:
+                    decision.state, decision.result = 'STALE', 'Настройки изменились. Анализ отменён'
+                    db.session.commit()
+                    return
+                stage = 'Анализ OpenAI'
+                result = await asyncio.wait_for(analyze(self.manager.app, dict(message=text, reply_to=reply,
+                    message_edited=decision.telegram_edit_at is not None,
+                    preferred_language=preferred_language, has_user_language_hint=language_hint,
+                    **locale_payload(agent), **dialogue, image_requested=image_requested,
+                    approved_examples=selected['examples'],
+                    moderation_rules=rules,
+                    permissions=dict(allow_delete=agent.allow_delete, allow_ban=agent.allow_ban, support_router=agent.support_router),
+                    recent_messages=[dict(text=row.text, is_ai=row.is_ai) for row in reversed(history)],
+                    user_history=[row.text for row in reversed(user_history)], verified_facts=facts,
+                    now=datetime.utcnow().isoformat()), image), 90)
             db.session.expire_all()
             if decision.state != 'ANALYZING' or decision.analysis_started_at != started:
                 return
             decision.addressed_to_agent = addressed
+            if selected is not None:
+                decision.memory_method, decision.memory_example_ids = selected['method'], selected['ids']
+            else:
+                decision.model = 'Прямое обращение'
             for key, value in result.items():
                 setattr(decision, key, value)
             if decision.language in ('UNKNOWN', 'MIXED') or (has_image and not language_hint):
                 decision.language = preferred_language
             stage = 'Проверка результата анализа'
             decision.reason = redact(decision.reason, 500)
-            decision.state, decision.result = policy(agent, decision, verified_facts(agent))
+            decision.state, decision.result = policy(agent, decision, verified_facts(agent), rules)
+            if blocked_link and (decision.state != 'READY' or decision.action not in ('DELETE', 'DELETE_BAN')):
+                self._record_blocked_link(agent, decision, record, 'Отдельное нарушение для удаления или бана не подтверждено')
+            elif decision.rule_ids and decision.action in ('DELETE', 'BAN', 'DELETE_BAN'):
+                names = [rule['title'] for rule in rules if rule['id'] in decision.rule_ids]
+                if names:
+                    decision.reason = redact('Правило: ' + ', '.join(names) + '. ' + decision.reason, 500)
             decision.training_needed = decision.state == 'REVIEW'
             decision.reply = redact(decision.reply, 1000) if decision.intent not in SUPPORT_INTENTS | SENSITIVE else decision.reply
             if decision.intent in SENSITIVE or decision.classification in SENSITIVE:
@@ -404,7 +451,8 @@ class AIAssistant:
                 decision.state = 'OBSERVED'
             elif agent.mode == 'ASSIST' and decision.state == 'READY':
                 decision.state = 'REVIEW'
-            agent.last_analysis_at, agent.last_error = datetime.utcnow(), ''
+            if not standalone:
+                agent.last_analysis_at, agent.last_error = datetime.utcnow(), ''
             db.session.commit()
             if decision.state == 'READY' and agent.mode == 'AUTO':
                 stage = 'Проверка перед действием в Telegram'
@@ -440,8 +488,27 @@ class AIAssistant:
                     return
             if decision.state not in FINAL_STATES:
                 decision.state, decision.result = 'REVIEW', error
+                if blocked_link and stage != 'Проверка перед действием в Telegram':
+                    record = AIMessage.query.filter_by(agent_id=agent.id, message_id=decision.message_id,
+                                                       fingerprint=decision.fingerprint).first()
+                    if record:
+                        self._record_blocked_link(agent, decision, record, error)
+                        if decision.state == 'READY':
+                            decision.state = 'REVIEW'
             agent.last_error = error
             db.session.commit()
+
+    @staticmethod
+    def _record_blocked_link(agent, decision, record, result):
+        decision.blocked_link = True
+        decision.intent, decision.classification = 'COMMUNITY_RULE_VIOLATION', 'RULE_VIOLATION'
+        decision.action, decision.confidence = 'DELETE', 1.0
+        decision.model, decision.reason = 'Фильтр ссылок', 'Адрес вне белого списка'
+        decision.reply, decision.fact_ids, decision.rule_ids = '', [], []
+        decision.state = 'OBSERVED' if agent.mode == 'OBSERVE' else (
+            'READY' if agent.mode == 'AUTO' and agent.allow_delete else 'REVIEW')
+        decision.result = result
+        record.text = '[Сообщение со сторонней ссылкой]'
 
     def cooldown(self, agent, decision, memory):
         now = datetime.utcnow()
@@ -522,6 +589,10 @@ class AIAssistant:
             decision.state, decision.result = 'STALE', 'Сообщение изменено или удалено'
             db.session.commit()
             return decision.state
+        if decision.blocked_link and (candidate != 'DELETE' or not has_blocked_link(agent, current)):
+            decision.state, decision.result = 'STALE', 'Ссылка больше не нарушает белый список'
+            db.session.commit()
+            return decision.state
         prompt = None
         if (not manual and agent.image_generation_enabled and not decision.has_image
                 and is_social_dialogue(agent, decision) and decision.intent == 'CASUAL_CHAT'
@@ -533,6 +604,13 @@ class AIAssistant:
             permissions = await asyncio.wait_for(client.get_permissions(int(agent.chat_id), 'me'), 10)
             if not permissions or not permissions.delete_messages:
                 raise AnalysisError('У аккаунта нет права удалять сообщения в этом чате')
+        if decision.blocked_link:
+            current = await asyncio.wait_for(client.get_messages(int(agent.chat_id), ids=decision.message_id), 10)
+            if (not current or getattr(current, 'out', False) or fingerprint(current) != decision.fingerprint
+                    or not has_blocked_link(agent, current)):
+                decision.state, decision.result = 'STALE', 'Сообщение со ссылкой изменено или удалено'
+                db.session.commit()
+                return decision.state
         if candidate in ('BAN', 'DELETE_BAN'):
             if not agent.chat_id.startswith('-100'):
                 raise AnalysisError('Бан доступен только в супергруппе Telegram')
@@ -563,6 +641,8 @@ class AIAssistant:
             gate.append(AIAgent.allow_ban == True)
         if candidate in ('DELETE', 'DELETE_BAN'):
             gate.append(AIAgent.allow_delete == True)
+        if decision.blocked_link:
+            gate.append(AIAgent.block_external_links == True)
         if candidate not in ('DELETE', 'BAN', 'DELETE_BAN') and decision.intent in INFO_INTENTS:
             gate.append(AIAgent.knowledge_revision == decision.knowledge_revision)
         claimed = AIDecision.query.filter_by(id=decision.id).filter(
@@ -767,6 +847,8 @@ class AIAssistant:
             return finish_error(exc)
 
     async def handle_channel_post(self, account_id, client, event):
+        if self.manager.clients.get(account_id) is not client:
+            return False
         with self.manager.app.app_context():
             agents = AIAgent.query.filter_by(account_id=account_id, channel_id=str(event.chat_id), consent=True).filter(AIAgent.mode != 'OFF').all()
             targets = [(agent.id, agent.created_at) for agent in agents]

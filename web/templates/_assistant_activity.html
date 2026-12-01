@@ -15,6 +15,7 @@
     <h3 class="fs-6 mb-0">{{ intent_labels.get(decision.intent, decision.intent) if decision.state not in ('QUEUED', 'ANALYZING') else state_labels.get(decision.state) }}</h3>
     <span class="badge bg-{{ 'success' if decision.state in ['SENT','DELETED','BANNED','DELETED_BANNED'] else 'warning text-dark' if decision.state in ['REVIEW','UNCERTAIN','PARTIAL'] else 'secondary' }}">{{ state_labels.get(decision.state, decision.state) }}</span>
     {% if decision.has_image %}<span class="small text-muted"><i class="bi bi-image me-1"></i>С изображением</span>{% endif %}
+    {% if decision.telegram_edit_at %}<span class="small text-muted">После правки в Telegram</span>{% endif %}
   </div>
   <div class="small text-muted mb-2">{{ decision.created_at.strftime('%d.%m.%Y %H:%M') }} UTC · #{{ decision.message_id }} · {{ decision.model }}</div>
   {% if decision.memory_example_ids %}<div class="small text-muted text-break mb-2">Пояснения: {{ 'по смыслу' if decision.memory_method == 'semantic' else 'по словам' }} · {% for example_id in decision.memory_example_ids %}#{{ example_id }}{{ ', ' if not loop.last else '' }}{% endfor %}</div>{% endif %}

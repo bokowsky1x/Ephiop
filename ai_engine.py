@@ -7,7 +7,8 @@ import re
 
 from openai import APIError, APIConnectionError, APITimeoutError, AsyncOpenAI
 from PIL import Image, ImageOps, UnidentifiedImageError
-from ai_locales import LANGUAGE_LABELS
+from ai_locales import LANGUAGE_LABELS, has_language_hint
+from ai_links import embedded_links
 
 LANGUAGES = (*LANGUAGE_LABELS, 'MIXED', 'UNKNOWN')
 INTENTS = ('GREETING', 'CASUAL_CHAT', 'FOOTBALL_DISCUSSION', 'POST_DISCUSSION', 'INFORMATION',
@@ -19,6 +20,9 @@ INTENTS = ('GREETING', 'CASUAL_CHAT', 'FOOTBALL_DISCUSSION', 'POST_DISCUSSION', 
            'CONTEST_ANSWER', 'SIMPLE_REACTION', 'COMMUNITY_RULE_VIOLATION', 'UNKNOWN')
 ACTIONS = ('REPLY', 'IGNORE', 'DELETE', 'BAN', 'DELETE_BAN', 'WARN', 'MODERATE', 'ESCALATE', 'HUMAN_REVIEW')
 CLASSIFICATIONS = ('SAFE', 'PAYMENT_SCREENSHOT', 'PAYMENT_DATA', 'PERSONAL_DATA', 'IDENTITY_DOCUMENT', 'SCAM', 'RULE_VIOLATION', 'UNKNOWN')
+SUPPORT_INTENTS = frozenset(('DEPOSIT_PROBLEM', 'WITHDRAWAL_PROBLEM', 'BALANCE_PROBLEM', 'ACCOUNT_PROBLEM',
+                             'SUPPORT_REQUEST', 'TECHNICAL_PROBLEM'))
+IMAGE_PAYMENT_EVIDENCE = ('PAYMENT_RECORD', 'MESSAGE_TEXT', 'GAME_RESULT', 'OTHER', 'UNCLEAR')
 _PRIVATE = re.compile(
     r'\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b|(?<!\w)\+?\d[\d ()-]{7,}\d(?!\w)|'
     r'(?i:\b(?:otp|transaction\s*(?:id)?|account\s*number|card\s*number|password|pin)\s*[:=#]?\s*[\w-]{4,})'
@@ -48,6 +52,12 @@ def fingerprint(message):
     data = dict(id=message.id, text=getattr(message, 'raw_text', None) or getattr(message, 'text', '') or '',
                 photo=getattr(getattr(message, 'photo', None), 'id', None),
                 document=getattr(getattr(message, 'document', None), 'id', None))
+    links = embedded_links(message)
+    if links:
+        data['embedded_links'] = links
+    edit_date = getattr(message, 'edit_date', None)
+    if edit_date is not None:
+        data['edit_date'] = edit_date.isoformat()
     return hashlib.sha256(json.dumps(data, sort_keys=True).encode('utf-8')).hexdigest()
 
 
@@ -164,15 +174,38 @@ def analysis_resources(profile='ethiopia'):
     return values[0], slang
 
 
+def check_image_payment(result, message):
+    evidence = result.pop('payment_evidence', None)
+    if evidence not in IMAGE_PAYMENT_EVIDENCE:
+        raise AnalysisError('AI не указал, на чём основано решение по платёжному изображению')
+    classification, intent = result['classification'], result['intent']
+    if classification in ('PERSONAL_DATA', 'IDENTITY_DOCUMENT'):
+        return
+    if classification not in ('PAYMENT_DATA', 'PAYMENT_SCREENSHOT') and intent not in SUPPORT_INTENTS | {'PAYMENT_DATA'}:
+        return
+    if evidence == 'PAYMENT_RECORD':
+        return
+    if evidence == 'MESSAGE_TEXT' and has_language_hint(re.sub(r'(?<!\w)#[\w-]+', '', message)):
+        return
+    if evidence == 'GAME_RESULT':
+        result.update(intent='SIMPLE_REACTION', classification='SAFE', action='IGNORE', reply='',
+                      reason='Игровой результат без обращения в поддержку', fact_ids=[], rule_ids=[])
+    elif result['action'] != 'IGNORE':
+        result.update(action='HUMAN_REVIEW', reply='', reason='Чек или проблема в тексте сообщения не подтверждены',
+                      fact_ids=[], rule_ids=[])
+
+
 async def analyze(app, payload, image=None):
     instructions, slang = analysis_resources(payload.get('language_profile', 'ethiopia'))
     payload = {**payload, 'slang': {**slang, **payload.get('glossary', {})}}
-    output_schema = schema(dict(language=enum(LANGUAGES), intent=enum(INTENTS), action=enum(ACTIONS),
-                                confidence=dict(type='number'), classification=enum(CLASSIFICATIONS),
-                                reply=dict(type='string'), reason=dict(type='string'),
-                                fact_ids=dict(type='array', items=dict(type='integer')),
-                                rule_ids=dict(type='array', items=dict(type='integer'))))
-    result = await ask(app, 'community_decision', instructions, payload, output_schema, image)
+    fields = dict(language=enum(LANGUAGES), intent=enum(INTENTS), action=enum(ACTIONS),
+                  confidence=dict(type='number'), classification=enum(CLASSIFICATIONS),
+                  reply=dict(type='string'), reason=dict(type='string'),
+                  fact_ids=dict(type='array', items=dict(type='integer')),
+                  rule_ids=dict(type='array', items=dict(type='integer')))
+    if image:
+        fields['payment_evidence'] = enum(IMAGE_PAYMENT_EVIDENCE)
+    result = await ask(app, 'community_decision', instructions, payload, schema(fields), image)
     if any(result[key] not in values for key, values in (
         ('language', LANGUAGES), ('intent', INTENTS), ('action', ACTIONS), ('classification', CLASSIFICATIONS))):
         raise AnalysisError('AI вернул неизвестную классификацию')
@@ -186,4 +219,6 @@ async def analyze(app, payload, image=None):
     for key in ('fact_ids', 'rule_ids'):
         if not isinstance(result[key], list) or len(result[key]) > 3 or any(type(value) is not int for value in result[key]):
             raise AnalysisError('AI вернул неверные ссылки на источники или правила')
+    if image:
+        check_image_payment(result, payload.get('message') or '')
     return result

@@ -31,15 +31,18 @@ def example_context(agent):
     if scenario:
         prefill.update(scenario)
     rule_id = request.args.get('rule', type=int)
+    test_rule = None
     if rule_id:
         rule = AIModerationRule.query.filter_by(id=rule_id, agent_id=agent.id).first()
         if rule:
+            test_rule = rule
             prefill.update(title=rule.title, text=rule.example, reply_context='', addressed_to_agent=False,
                            expected=dict(intent='COMMUNITY_RULE_VIOLATION', classification='RULE_VIOLATION', action=rule.action))
     source = None
     if request.args.get('correct', '').isdigit():
         source = AIDecision.query.filter_by(id=int(request.args['correct']), agent_id=agent.id).first()
         if source:
+            test_rule = None
             record = AIMessage.query.filter_by(agent_id=agent.id, message_id=source.message_id).first()
             prefill.update(title=f'Исправление #{source.message_id}',
                            text=record.text if record and record.text != '[PRIVATE MESSAGE]' else '',
@@ -47,7 +50,7 @@ def example_context(agent):
                            expected={key: getattr(source, key) for key in ('language', 'intent', 'classification', 'action')},
                            corrected_reply=redact(source.reply, 800))
     tokens = {row.id: signer().dumps([row.id, row.created_at.isoformat(), secrets.token_hex(16)]) for row in examples}
-    return dict(examples=examples, prefill=prefill, correction_source=source, replay_tokens=tokens)
+    return dict(examples=examples, prefill=prefill, correction_source=source, replay_tokens=tokens, test_rule=test_rule)
 
 
 def ensure_agent(agent):
@@ -109,7 +112,13 @@ def add_example(agent_id):
             if not source or source.created_at.isoformat() != request.form.get('source_created_at'):
                 raise ValueError('Исходное решение изменилось. Обновите страницу')
             source_id = source.id
-        example = AIExample(agent_id=agent_id, image=image, expected=expected, source_decision_id=source_id,
+        test_rule_id = None
+        if request.form.get('test_rule_id'):
+            rule = AIModerationRule.query.filter_by(id=request.form.get('test_rule_id', type=int), agent_id=agent_id).first()
+            if not rule or rule.created_at.isoformat() != request.form.get('test_rule_created_at'):
+                raise ValueError('Правило изменилось. Обновите страницу')
+            test_rule_id = rule.id
+        example = AIExample(agent_id=agent_id, image=image, expected=expected, source_decision_id=source_id, test_rule_id=test_rule_id,
                             addressed_to_agent=request.form.get('addressed_to_agent') == 'on', **values)
         if request.form.get('approved') == 'on':
             validate_approval(example)

@@ -7,8 +7,10 @@ from sqlalchemy.exc import IntegrityError
 
 from ai_engine import redact
 from ai_locales import LANGUAGE_LABELS, NOTICE_LANGUAGES, parse_glossary, valid_contact
+from ai_moderation import MODERATION_PRESETS
 from ai_health import checks, telegram_checks
 from ai_knowledge import STATUSES, archive, import_site, ingest, source_url_allowed, telegram_source
+from ai_links import normalize_allowlist
 from models import Account, AIAgent, AIDecision, AIExample, AIReplayRun, AIModerationRule, AIFact, AIFactHistory, AIMessage, AIUserContext, db
 from web.assistant_display import ACTION_LABELS, CLASSIFICATION_LABELS, INTENT_LABELS, MODE_LABELS, STATE_LABELS
 from web.routes.profile import run
@@ -20,7 +22,7 @@ DELETE_FLAGS = ('delete_personal_data', 'delete_payment_data', 'delete_identity_
 SETTING_FIELDS = {
     'settings': ('name', 'mode', 'account_id', 'chat_id', 'channel_id', 'consent', 'vision'),
     'dialogue': ('dialogue_enabled', 'dialogue_alias', 'dialogue_persona', 'community_replies', 'image_generation_enabled'),
-    'moderation': ('allow_delete', 'allow_ban', 'scam_detection', *DELETE_FLAGS),
+    'moderation': ('allow_delete', 'allow_ban', 'scam_detection', *DELETE_FLAGS, 'block_external_links', 'allowed_links'),
     'advanced': ('fallback_language', 'language_profile', 'custom_language', 'language_instructions', 'glossary',
                  'information', 'semantic_memory', 'reply_confidence', 'moderation_confidence',
                  'vision_confidence', 'ban_confidence', 'chat_cooldown', 'user_cooldown', 'intent_cooldown', 'fact_max_age_hours'),
@@ -90,7 +92,7 @@ def locale_fields(agent, data, language, mode, support_router):
     return locale
 
 
-def settings(agent, data):
+def settings(agent, data, *, section=None):
     name, mode = data.get('name', '').strip(), data.get('mode', '')
     if not name or len(name) > 100 or mode not in MODES:
         raise ValueError('Укажите название и режим работы')
@@ -109,6 +111,8 @@ def settings(agent, data):
             raise ValueError('Укажите отдельный официальный канал с ID -100…')
     flags = {flag: data.get(flag) == 'on' for flag in FLAGS}
     flags.update({flag: data.get(flag) == 'on' for flag in DELETE_FLAGS})
+    block_external_links = data.get('block_external_links', 'on' if agent.block_external_links else '') == 'on'
+    allowed_links = normalize_allowlist(data.get('allowed_links', agent.allowed_links or ''))
     dialogue_enabled = data.get('dialogue_enabled', 'on' if agent.dialogue_enabled else '') == 'on'
     image_generation = data.get('image_generation_enabled', 'on' if agent.image_generation_enabled else '') == 'on'
     alias = ' '.join(data.get('dialogue_alias', agent.dialogue_alias or '').split())
@@ -121,8 +125,8 @@ def settings(agent, data):
     if language not in LANGUAGE_LABELS:
         raise ValueError('Выберите язык ответов без подписи')
     locale = locale_fields(agent, data, language, mode, flags['support_router'])
-    if mode == 'AUTO' and data.get('auto_confirm') != 'on':
-        raise ValueError('Подтвердите автоматические действия для режима AUTO')
+    if mode == 'AUTO' and section in (None, 'settings') and data.get('auto_confirm') != 'on':
+        raise ValueError('Подтвердите автоматические действия или выберите другой режим')
     if mode != 'OFF' and (not flags['consent'] or not current_app.config.get('OPENAI_API_KEY')):
         raise ValueError('Для анализа нужны OPENAI_API_KEY и разрешение передачи данных в OpenAI')
     if flags['semantic_memory'] and (not flags['consent'] or not current_app.config.get('OPENAI_API_KEY')):
@@ -152,6 +156,7 @@ def settings(agent, data):
         agent.knowledge_revision += 1
     agent.name, agent.mode, agent.chat_id, agent.channel_id, agent.account_id = name, mode, chat_id, channel_id, account.id
     agent.fallback_language = language
+    agent.block_external_links, agent.allowed_links = block_external_links, allowed_links
     agent.dialogue_enabled, agent.dialogue_alias, agent.dialogue_persona = dialogue_enabled, alias, persona
     agent.image_generation_enabled = image_generation
     for key, value in locale.items():
@@ -172,14 +177,15 @@ def section_settings(agent, section):
     for fields in SETTING_FIELDS.values():
         for key in fields:
             value = getattr(agent, key)
-            if key in FLAGS or key in DELETE_FLAGS or key in ('dialogue_enabled', 'image_generation_enabled'):
+            if key in FLAGS or key in DELETE_FLAGS or key in ('dialogue_enabled', 'image_generation_enabled', 'block_external_links'):
                 data[key] = form.get(key) if key in section_fields else ('on' if value else '')
             elif key in section_fields:
                 data[key] = form.get(key, str(value) if value is not None else '')
             elif value is not None:
                 data[key] = str(value)
     data['support_router'] = 'on' if agent.support_router else ''
-    data['auto_confirm'] = form.get('auto_confirm')
+    if section == 'settings':
+        data['auto_confirm'] = form.get('auto_confirm')
     return data
 
 
@@ -230,7 +236,7 @@ def edit(agent_id):
         try:
             if AIDecision.query.filter_by(agent_id=agent.id, state='RUNNING').first():
                 raise ValueError('Дождитесь завершения текущего действия')
-            settings(agent, section_settings(agent, section) if section else request.form)
+            settings(agent, section_settings(agent, section) if section else request.form, section=section or None)
             AIDecision.query.filter_by(agent_id=agent.id).filter(AIDecision.state.in_(('READY', 'REVIEW'))).update({'state': 'STALE'}, synchronize_session='fetch')
             db.session.commit()
             flash('Настройки сохранены', 'success')
@@ -264,6 +270,7 @@ def edit(agent_id):
         **(training_context(agent, tab) if tab == 'training' else {}),
         moderation_rules=(AIModerationRule.query.filter_by(agent_id=agent.id)
                           .order_by(AIModerationRule.id.desc()).all()) if tab == 'moderation' else [],
+        moderation_presets=MODERATION_PRESETS,
         training_count=AIDecision.query.filter_by(agent_id=agent.id, training_needed=True, training_status='OPEN').filter(
             ~AIDecision.state.in_(('QUEUED', 'ANALYZING', 'RUNNING', 'SENT', 'DELETED', 'BANNED', 'DELETED_BANNED', 'PARTIAL', 'UNCERTAIN'))).count(),
         accounts=Account.query.filter_by(status='authorized').all() if tab == 'settings' else [],

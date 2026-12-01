@@ -49,7 +49,7 @@ def verified_facts(agent, now=None):
     return [dict(id=fact.id, title=fact.title, summary=fact.summary, code=fact.code,
                  status='EXPIRED' if fact.end_at and fact.end_at <= now and fact.status in ('ACTIVE', 'UPCOMING') else fact.status,
                  source_url=fact.source_url, verified_at=fact.verified_at.isoformat(), revision=fact.revision,
-                 related_sources=[row.source_url for row in AIFact.query.filter_by(related_id=fact.id, approved=True, deleted=False).filter(
+                 related_sources=[row.source_url for row in AIFact.query.filter_by(agent_id=agent.id, related_id=fact.id, approved=True, deleted=False).filter(
                      AIFact.verified_at >= now - timedelta(hours=agent.fact_max_age_hours)).limit(3).all()
                                   if source_url_allowed(row.source_url, agent.channel_id)])
             for fact in rows if source_url_allowed(fact.source_url, agent.channel_id)]

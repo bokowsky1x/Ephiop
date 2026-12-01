@@ -20,6 +20,10 @@
   <div class="col-md-4"><label class="form-label" for="agent-channel">ID официального канала</label><input id="agent-channel" name="channel_id" class="form-control" value="{{ agent.channel_id if agent else '' }}" placeholder="-100…" pattern="-100\d+"></div>
   <div class="col-md-4"><label class="form-label" for="agent-mode">Режим</label><select id="agent-mode" name="mode" class="form-select">{% for mode in modes %}<option value="{{ mode }}" {{ 'selected' if (agent and agent.mode == mode) or (not agent and mode == 'OFF') else '' }}>{{ mode_labels[mode] }}</option>{% endfor %}</select></div>
 </div>
+<div class="form-check mt-3">
+  <input class="form-check-input" type="checkbox" id="agent-auto-confirm" name="auto_confirm" {{ 'checked' if agent and agent.mode == 'AUTO' else '' }}>
+  <label class="form-check-label" for="agent-auto-confirm">Подтверждаю ответы, удаления и баны в пределах разрешений автоматического режима</label>
+</div>
 <fieldset class="mt-4">
   <legend class="fs-6 fw-semibold">Данные для анализа</legend>
   {{ option('consent', 'Разрешаю передавать текст и выбранные изображения чата в OpenAI', false) }}
@@ -42,7 +46,7 @@
 <div class="mb-3">
   <label class="form-label" for="agent-dialogue-alias">Имя для обращения</label>
   <input class="form-control" id="agent-dialogue-alias" name="dialogue_alias" value="{{ agent.dialogue_alias if agent else '' }}" maxlength="40" placeholder="Бендер">
-  <div class="form-text">Например, «Бендер, ты тут?». Ответ на сообщение агента и @упоминание работают и без имени.</div>
+  <div class="form-text">Например, «{{ agent.dialogue_alias if agent and agent.dialogue_alias else 'Арни' }}» или «{{ agent.dialogue_alias if agent and agent.dialogue_alias else 'Арни' }} ты тут?». Можно также ответить на сообщение агента или упомянуть его @username.</div>
 </div>
 <div class="mb-3">
   <label class="form-label" for="agent-dialogue-persona">Характер</label>
@@ -93,6 +97,13 @@
 </details>
 {% endif %}
 {% if creating or tab == 'moderation' %}
+<fieldset class="mb-4">
+  <legend class="fs-6 fw-semibold">Сторонние ссылки и приглашения</legend>
+  {{ option('block_external_links', 'Блокировать ссылки вне белого списка') }}
+  <label for="agent-allowed-links" class="form-label mt-3">Белый список ссылок</label>
+  <textarea id="agent-allowed-links" name="allowed_links" class="form-control" rows="4" maxlength="5000" placeholder="example.org&#10;*.example.org&#10;t.me/official_channel">{{ agent.allowed_links if agent else '' }}</textarea>
+  <div class="form-text">Один домен или канал на строку. Для поддоменов добавьте <code>*.example.org</code>. Пустой список блокирует все ссылки при включённом фильтре. Действие: только удаление.</div>
+</fieldset>
 <fieldset>
   <legend class="fs-6 fw-semibold">Разрешённые действия</legend>
   {{ option('scam_detection', 'Распознавать мошенничество', true) }}
@@ -113,10 +124,4 @@
 {% if creating %}
   </div>
 </details>
-{% endif %}
-{% if creating or tab == 'settings' or agent.mode == 'AUTO' %}
-<div class="form-check mt-4">
-  <input class="form-check-input" type="checkbox" id="agent-auto-confirm" name="auto_confirm">
-  <label class="form-check-label" for="agent-auto-confirm">Подтверждаю ответы, удаления и баны в пределах разрешений автоматического режима</label>
-</div>
 {% endif %}

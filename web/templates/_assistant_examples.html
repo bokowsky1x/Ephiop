@@ -4,6 +4,11 @@
   <form method="post" action="{{ url_for('assistant.add_example', agent_id=agent.id) }}" enctype="multipart/form-data" class="row g-3 mt-1" style="max-width:1000px">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <input type="hidden" name="agent_created_at" value="{{ agent.created_at.isoformat() }}">
+    {% if test_rule %}
+    <input type="hidden" name="test_rule_id" value="{{ test_rule.id }}">
+    <input type="hidden" name="test_rule_created_at" value="{{ test_rule.created_at.isoformat() }}">
+    <div class="col-12 small text-secondary">Правило «{{ test_rule.title }}» будет использовано в тесте, даже если выключено для чата.</div>
+    {% endif %}
     {% if correction_source %}<input type="hidden" name="source_decision_id" value="{{ correction_source.id }}"><input type="hidden" name="source_created_at" value="{{ correction_source.created_at.isoformat() }}">{% endif %}
     <div class="col-12"><label class="form-label" for="example-title">Название</label><input id="example-title" name="title" class="form-control" maxlength="100" value="{{ prefill.title }}" required></div>
     <div class="col-md-6"><label class="form-label" for="example-text">Обезличенный текст / описание изображения</label><textarea id="example-text" name="text" class="form-control" rows="3" maxlength="2000">{{ prefill.text }}</textarea></div>

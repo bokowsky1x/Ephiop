@@ -8,7 +8,26 @@
   <div class="col-12"><div class="form-check"><input id="rule-anonymized-{{ suffix }}" name="anonymized" type="checkbox" class="form-check-input" required><label for="rule-anonymized-{{ suffix }}" class="form-check-label">Пример и пояснение не содержат личных данных</label></div></div>
 {% endmacro %}
 <div class="d-flex gap-2 flex-wrap mb-4"><span class="badge bg-{{ 'warning text-dark' if agent.allow_delete else 'secondary' }}">Удаление: {{ 'разрешено' if agent.allow_delete else 'выключено' }}</span><span class="badge bg-{{ 'danger' if agent.allow_ban else 'secondary' }}">Бан: {{ 'разрешён' if agent.allow_ban else 'выключен' }}</span></div>
-<section class="border-bottom pb-4 mb-4"><details {{ 'open' if not moderation_rules else '' }}><summary class="fw-semibold">Новое правило с примером</summary><form method="post" action="{{ url_for('assistant.save_rule', agent_id=agent.id) }}" class="row g-3 mt-1" style="max-width:1000px"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="agent_created_at" value="{{ agent.created_at.isoformat() }}">{{ rule_fields(none, 'new') }}<div class="col-12"><button class="btn btn-primary"><i class="bi bi-plus-circle me-1"></i>Добавить правило</button></div></form></details></section>
+<section class="border-bottom pb-3 mb-4" aria-labelledby="preset-rules-title">
+  <h3 id="preset-rules-title" class="fs-6 fw-semibold">Готовые правила</h3>
+  <ul class="small mb-3">
+    <li>Сторонние ссылки: {{ 'блокируются' if agent.block_external_links else 'фильтр выключен' }}. Настройка в белом списке выше.</li>
+    {% for preset in moderation_presets.values() %}<li>{{ preset.title }} → {{ rule_action_names[preset.action] }}</li>{% endfor %}
+  </ul>
+  {% set enabled = moderation_rules|selectattr('enabled')|map(attribute='preset_key')|list %}
+  {% set installed = moderation_rules|map(attribute='preset_key')|list %}
+  {% if moderation_presets.keys()|reject('in', enabled)|list %}
+  <form method="post" action="{{ url_for('assistant.install_presets', agent_id=agent.id) }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="agent_created_at" value="{{ agent.created_at.isoformat() }}">
+    {% if moderation_presets.keys()|reject('in', installed)|list %}
+    <button class="btn btn-sm btn-outline-primary" type="submit"><i class="bi bi-collection me-1"></i>Добавить готовые правила</button>
+    {% endif %}
+    <button class="btn btn-sm btn-outline-primary" type="submit" name="enable_presets" value="on">Включить готовые правила</button>
+  </form>
+  {% else %}<div class="small text-secondary">Готовые правила включены</div>{% endif %}
+</section>
+<section class="border-bottom pb-4 mb-4"><details><summary class="fw-semibold">Новое правило с примером</summary><form method="post" action="{{ url_for('assistant.save_rule', agent_id=agent.id) }}" class="row g-3 mt-1" style="max-width:1000px"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="agent_created_at" value="{{ agent.created_at.isoformat() }}">{{ rule_fields(none, 'new') }}<div class="col-12"><button class="btn btn-primary"><i class="bi bi-plus-circle me-1"></i>Добавить правило</button></div></form></details></section>
 {% for rule in moderation_rules %}
 <section class="border-bottom pb-4 mb-4">
   <div class="d-flex gap-2 align-items-center flex-wrap mb-2"><h2 class="fs-6 mb-0 text-break">#{{ rule.id }} {{ rule.title }}</h2><span class="badge bg-{{ 'success' if rule.enabled else 'secondary' }}">{{ 'Включено' if rule.enabled else 'Выключено' }}</span><span class="badge text-wrap text-start bg-{{ 'danger' if rule.action in ['BAN','DELETE_BAN'] else 'warning text-dark' }}">{{ rule_action_names.get(rule.action, rule.action) }}</span></div>

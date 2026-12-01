@@ -14,7 +14,7 @@ from ai_assistant import policy, privacy_warning, support_reply
 from ai_engine import AnalysisError, analysis_resources, analyze
 from ai_examples import approved_examples
 from ai_locales import has_language_hint, parse_glossary, valid_contact
-from models import AIAgent, AIDecision, AIExample, AIReplayRun, db
+from models import AIAgent, AIDecision, AIExample, AIModerationRule, AIReplayRun, db
 
 
 class ExampleTests(unittest.TestCase):
@@ -176,6 +176,22 @@ class ExampleTests(unittest.TestCase):
         self.assertFalse(replay.outcome['would_execute'])
         self.assertEqual(len(replay.prompt_version), 64)
 
+    def test_sandbox_can_evaluate_a_disabled_rule_without_enabling_it(self):
+        self.agent.allow_delete = True
+        rule = AIModerationRule(agent_id=self.agent.id, title='Вакансии', example='Пишите по поводу вакансии.',
+                                guidance='Удалять рекламу вакансий.', action='DELETE')
+        db.session.add(rule)
+        db.session.commit()
+        self.add(title=rule.title, text=rule.example, test_rule_id=str(rule.id),
+                 test_rule_created_at=rule.created_at.isoformat(), expected_intent='COMMUNITY_RULE_VIOLATION',
+                 expected_action='DELETE', expected_classification='RULE_VIOLATION')
+        _, response = self.run_case(AIExample.query.one(), helpers.decision_result(language='RUSSIAN',
+            intent='COMMUNITY_RULE_VIOLATION', classification='RULE_VIOLATION', action='DELETE', rule_ids=[rule.id], reply=''))
+        self.assertEqual([row['id'] for row in response.call_args.args[3]['moderation_rules']], [rule.id])
+        self.assertEqual(AIReplayRun.query.one().state, 'PASS')
+        self.assertFalse(rule.enabled)
+        self.assertEqual(self.telegram.deleted, [])
+
     def test_replay_of_dialogue_uses_saved_character_without_telegram(self):
         self.agent.dialogue_enabled = True
         self.agent.dialogue_persona = 'Дружелюбный робот'
@@ -297,7 +313,7 @@ class ExampleTests(unittest.TestCase):
         self.assertEqual(self.client.get('/media/' + name).status_code, 404)
         self.agent.vision = True
         db.session.commit()
-        _, fake = self.run_case(example, result=helpers.decision_result(language='ENGLISH'))
+        _, fake = self.run_case(example, result=helpers.decision_result(language='ENGLISH', payment_evidence='OTHER'))
         self.assertEqual(AIReplayRun.query.one().outcome['language'], 'RUSSIAN')
         self.assertEqual(fake.call_args.args[-1]['type'], 'input_image')
 
@@ -360,10 +376,14 @@ class ExampleTests(unittest.TestCase):
                 db.session.commit()
                 for column in ('language_profile', 'custom_language', 'language_instructions', 'glossary',
                                'support_contact', 'support_text', 'privacy_text', 'dialogue_enabled',
-                               'dialogue_alias', 'dialogue_persona'):
+                               'dialogue_alias', 'dialogue_persona', 'block_external_links', 'allowed_links'):
                     db.session.execute(text(f'ALTER TABLE ai_agents DROP COLUMN {column}'))
                 for table in ('ai_decisions', 'ai_examples'):
                     db.session.execute(text(f'ALTER TABLE {table} DROP COLUMN addressed_to_agent'))
+                db.session.execute(text('ALTER TABLE ai_decisions DROP COLUMN blocked_link'))
+                db.session.execute(text('ALTER TABLE ai_examples DROP COLUMN test_rule_id'))
+                db.session.execute(text('DROP INDEX uq_ai_moderation_preset'))
+                db.session.execute(text('ALTER TABLE ai_moderation_rules DROP COLUMN preset_key'))
                 db.session.commit()
                 db.session.remove()
                 db.engine.dispose()
@@ -375,6 +395,7 @@ class ExampleTests(unittest.TestCase):
                     self.assertEqual(agent.support_contact, 'support@betjam.com')
                     self.assertFalse(agent.allow_delete)
                     self.assertFalse(agent.dialogue_enabled)
+                    self.assertFalse(agent.block_external_links)
                     self.assertEqual(AIReplayRun.query.one().state, 'ERROR')
                     self.assertFalse(AIExample.query.one().running)
                     self.assertFalse(AIExample.query.one().addressed_to_agent)

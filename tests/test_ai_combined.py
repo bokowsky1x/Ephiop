@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -85,6 +86,86 @@ class CombinedTests(unittest.TestCase):
         page = self.client.get(f'/assistant/{self.agent.id}?tab=deleted').get_data(as_text=True)
         self.assertIn('Удалено, автор заблокирован', page)
         self.assertIn('Бан: Подтверждено', page)
+
+    def test_preset_package_runs_from_admin_settings_to_telegram_and_journal(self):
+        self.active()
+        path = f'/assistant/{self.agent.id}'
+        form = dict(csrf_token=self.csrf, agent_created_at=self.agent_created_at)
+        self.client.post(path + '/moderation/presets', data={**form, 'enable_presets': 'on'})
+        db.session.expire_all()
+        self.client.post(path, data={**form, 'section': 'moderation', 'agent_revision': str(self.agent.revision),
+            'block_external_links': 'on', 'allowed_links': 'trusted.example', 'allow_delete': 'on', 'allow_ban': 'on'})
+        db.session.expire_all()
+        cases = (
+            ('recruitment', 'Уборка и помощь по дому. По заказам пишите в личку', 'DELETED_BANNED'),
+            ('earning_scam', 'Внесите $30 за оплачиваемые задания: https://spam.example', 'DELETED_BANNED'),
+        )
+        for message_id, (key, text, state) in enumerate(cases, 1):
+            with self.subTest(rule=key):
+                rule = AIModerationRule.query.filter_by(agent_id=self.agent.id, preset_key=key, enabled=True).one()
+                sender_id = 20 + message_id
+                event = self.event(helpers.message(message_id, text, sender_id=sender_id), user_id=sender_id)
+                _, model = self.handle(event, self.violation(rule))
+                self.assertIn(rule.id, {item['id'] for item in model.call_args.args[1]['moderation_rules']})
+                self.assertEqual(self.latest().state, state, self.latest().result)
+        ignored = helpers.decision_result(intent='SIMPLE_REACTION', action='IGNORE', reply='')
+        self.handle(self.event(helpers.message(3, 'Это предупреждение о мошенниках', sender_id=24)), ignored)
+        self.assertEqual(self.latest().state, 'IGNORED')
+        self.handle(self.event(helpers.message(4, 'https://trusted.example', sender_id=24)), ignored)
+        self.assertEqual(self.latest().state, 'IGNORED')
+        self.handle(self.event(helpers.message(5, 'https://external.example', sender_id=24)), ignored)
+        self.assertEqual(self.latest().state, 'DELETED')
+        self.assertTrue(self.latest().blocked_link)
+        self.assertEqual(self.telegram.deleted, [1, 2, 5])
+        self.assertEqual([item[1] for item in self.telegram.banned], [21, 22])
+        self.assertEqual(self.telegram.sent, [])
+        journal = self.client.get(path + '?tab=deleted').get_data(as_text=True)
+        for label in ('Вакансии и реклама услуг', 'Мошеннический заработок', 'Фильтр ссылок'):
+            self.assertIn(label, journal)
+
+    def test_edited_message_is_moderated_and_duplicate_or_older_updates_are_ignored(self):
+        self.active()
+        path = f'/assistant/{self.agent.id}'
+        self.client.post(path + '/moderation/presets', data=dict(
+            csrf_token=self.csrf, agent_created_at=self.agent_created_at, enable_presets='on'))
+        rule = AIModerationRule.query.filter_by(agent_id=self.agent.id, preset_key='earning_scam').one()
+        ignored = helpers.decision_result(intent='SIMPLE_REACTION', action='IGNORE', reply='')
+        posted = datetime.now(timezone.utc) - timedelta(seconds=40)
+        original = self.event(helpers.message(text='Добрый день всем', date=posted, sender_id=22))
+        harmless_edit = self.event(helpers.message(text='Добрый день всем!', date=posted,
+            edit_date=posted + timedelta(seconds=10), sender_id=22))
+        scam = self.event(helpers.message(text=rule.example, date=posted,
+            edit_date=posted + timedelta(seconds=35), sender_id=22))
+
+        async def dispatch(event):
+            self.telegram.messages[event.message.id] = event.message
+            return await self.manager._handle_ai_event(self.account_id, self.telegram, event)
+
+        with patch('ai_assistant.analyze', new=AsyncMock(side_effect=[ignored, ignored, self.violation(rule)])) as model:
+            for event in (original, harmless_edit, scam, scam):
+                self.assertTrue(asyncio.run(dispatch(event)))
+            late = self.event(helpers.message(text='Что нового?', date=posted,
+                edit_date=posted + timedelta(seconds=20), sender_id=22))
+            self.assertTrue(asyncio.run(dispatch(late)))
+        self.assertEqual(model.await_count, 3)
+        self.assertEqual([call.args[1]['message_edited'] for call in model.await_args_list], [False, True, True])
+        self.assertEqual(self.latest().state, 'DELETED_BANNED')
+        self.assertEqual(self.telegram.operations, ['ban', 'delete'])
+        self.assertIn('После правки в Telegram', self.client.get(path + '?tab=deleted').get_data(as_text=True))
+
+    def test_link_can_still_be_reviewed_after_failed_combined_analysis(self):
+        self.prepare()
+        self.agent.block_external_links = True
+        db.session.commit()
+        with patch('ai_assistant.analyze', new=AsyncMock(side_effect=ValueError('Unavailable'))):
+            event = self.event(helpers.message(text='https://external.example', sender_id=22))
+            asyncio.run(self.assistant.handle_message(self.account_id, self.telegram, event))
+        row = self.latest()
+        self.assertTrue(row.blocked_link)
+        self.assertEqual((row.state, row.action), ('REVIEW', 'DELETE'))
+        self.assertEqual(self.telegram.operations, [])
+        asyncio.run(self.assistant.execute(row.id, 'DELETE', row.created_at.isoformat()))
+        self.assertEqual(self.telegram.operations, ['delete'])
 
     def test_both_opt_in_permissions_and_exact_matching_rule_are_required(self):
         rule = self.prepare()

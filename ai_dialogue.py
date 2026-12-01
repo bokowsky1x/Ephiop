@@ -8,6 +8,10 @@ from models import AIMessage
 
 SOCIAL_INTENTS = frozenset(('GREETING', 'CASUAL_CHAT', 'FOOTBALL_DISCUSSION'))
 DIALOGUE_PAUSE_SECONDS = 5
+DIRECT_TURN = (
+    r'(?:привет|здравствуй(?:те)?|ты|вы|что|как|где|когда|почему|можно|скажи|ответь|помоги|'
+    r'расскажи|объясни|нарисуй|сгенерируй|hello|hi|hey|can|could|how|what|tell|draw|/image|/картинка)(?!\w)'
+)
 
 
 def username_pattern(username):
@@ -31,7 +35,28 @@ async def current_username(client, text):
 
 
 def address_prefix(alias):
-    return re.compile(rf'^\s*{re.escape(alias)}\s*(?:[,!:?…]|$)', re.IGNORECASE) if alias else None
+    if not alias:
+        return None
+    return re.compile(rf'^\s*{re.escape(alias)}(?:\s*[,!:?…]|\s*$|\s+(?={DIRECT_TURN}|[^\n]*[?؟፧]\s*$))',
+                      re.IGNORECASE)
+
+
+def is_address_ping(agent, text, username=''):
+    address = text.strip(' \r\n\t,.!?…:;؟፧').casefold()
+    alias = (agent.dialogue_alias or '').casefold()
+    return bool(address and ((alias and address == alias) or (username and address == '@' + username.casefold())))
+
+
+def ping_result(language):
+    responses = {
+        'RUSSIAN': 'Я на связи! Что обсудим?',
+        'AMHARIC': 'እዚህ ነኝ! ምን ልርዳዎት?',
+        'AMHARIC_LATIN': 'Ezih negn! Min lirdawot?',
+        'OROMO': 'As jira! Maal isin gargaaruu danda’a?',
+    }
+    return dict(language=language, intent='CASUAL_CHAT', classification='SAFE', confidence=1.0, action='REPLY',
+                reply=responses.get(language, "I'm here! What can I help with?"),
+                reason='Обращение по имени или @username', fact_ids=[], rule_ids=[])
 
 
 def is_addressed(agent, message, text, reply, username=''):
@@ -41,7 +66,7 @@ def is_addressed(agent, message, text, reply, username=''):
         return True
     handle = username_pattern(username)
     alias = address_prefix(agent.dialogue_alias)
-    return bool((handle and handle.search(text)) or (alias and alias.match(text)))
+    return bool(is_address_ping(agent, text, username) or (handle and handle.search(text)) or (alias and alias.match(text)))
 
 
 def dialogue_history(agent_id, user_id, before_message_id):
@@ -58,6 +83,7 @@ def dialogue_history(agent_id, user_id, before_message_id):
 def dialogue_payload(agent, addressed, history=()):
     addressed = bool(getattr(agent, 'dialogue_enabled', False) and addressed)
     return dict(addressed_to_agent=addressed,
+                dialogue_name=getattr(agent, 'dialogue_alias', '') if addressed else '',
                 dialogue_persona=agent.dialogue_persona if addressed else '',
                 dialogue_history=list(history) if addressed else [])
 

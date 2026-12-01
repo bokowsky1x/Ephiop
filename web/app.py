@@ -41,6 +41,8 @@ def create_app(telegram_manager=None):
             'dialogue_persona': "TEXT NOT NULL DEFAULT ''",
             'memory_error': "TEXT NOT NULL DEFAULT ''", 'memory_retry_at': 'DATETIME',
             'allow_ban': 'BOOLEAN NOT NULL DEFAULT 0',
+            'block_external_links': 'BOOLEAN NOT NULL DEFAULT 0',
+            'allowed_links': "TEXT NOT NULL DEFAULT ''",
             'ban_confidence': 'FLOAT NOT NULL DEFAULT 0.98',
             'language_profile': "VARCHAR(20) NOT NULL DEFAULT 'ethiopia'",
             'custom_language': "VARCHAR(80) NOT NULL DEFAULT ''",
@@ -58,8 +60,10 @@ def create_app(telegram_manager=None):
             'training_status': "VARCHAR(20) NOT NULL DEFAULT 'OPEN'",
             'analysis_attempts': 'INTEGER NOT NULL DEFAULT 0',
             'next_analysis_at': 'DATETIME', 'analysis_started_at': 'DATETIME',
+            'telegram_edit_at': 'DATETIME',
             'has_reply': 'BOOLEAN NOT NULL DEFAULT 1',
             'addressed_to_agent': 'BOOLEAN NOT NULL DEFAULT 0',
+            'blocked_link': 'BOOLEAN NOT NULL DEFAULT 0',
             'embedding': 'JSON', 'embedding_hash': "VARCHAR(64) DEFAULT ''",
             'memory_method': "VARCHAR(20) NOT NULL DEFAULT 'words'",
             'memory_example_ids': "JSON NOT NULL DEFAULT '[]'",
@@ -69,6 +73,11 @@ def create_app(telegram_manager=None):
                 db.session.execute(text(f'ALTER TABLE ai_decisions ADD COLUMN {name} {definition}'))
         if 'training_needed' not in decision_columns:
             db.session.execute(text("UPDATE ai_decisions SET training_needed = 1 WHERE state = 'REVIEW' AND confidence > 0"))
+        if 'preset_key' not in {column['name'] for column in inspect(db.engine).get_columns('ai_moderation_rules')}:
+            db.session.execute(text('ALTER TABLE ai_moderation_rules ADD COLUMN preset_key VARCHAR(30)'))
+            db.session.execute(text('CREATE UNIQUE INDEX IF NOT EXISTS uq_ai_moderation_preset ON ai_moderation_rules (agent_id, preset_key)'))
+        from ai_moderation import upgrade_recruitment_preset
+        upgrade_recruitment_preset()
         AIDecision.query.filter_by(state='UNCERTAIN', action='DELETE_BAN', ban_status='RUNNING').update({'ban_status': 'UNCERTAIN'})
         AIDecision.query.filter_by(state='UNCERTAIN', action='DELETE_BAN', delete_status='RUNNING').update({'delete_status': 'UNCERTAIN'})
         AIDecision.query.filter_by(state='UNCERTAIN', action='DELETE_BAN', delete_status='PENDING').update({'delete_status': 'SKIPPED'})
@@ -77,6 +86,7 @@ def create_app(telegram_manager=None):
         example_columns = {column['name'] for column in inspect(db.engine).get_columns('ai_examples')}
         for name, definition in {'guidance': "TEXT NOT NULL DEFAULT ''", 'kind': "VARCHAR(20) NOT NULL DEFAULT 'test'",
                                  'addressed_to_agent': 'BOOLEAN NOT NULL DEFAULT 0',
+                                 'test_rule_id': 'INTEGER',
                                  'embedding': 'JSON', 'embedding_hash': "VARCHAR(64) DEFAULT ''"}.items():
             if name not in example_columns:
                 db.session.execute(text(f'ALTER TABLE ai_examples ADD COLUMN {name} {definition}'))

@@ -4,6 +4,7 @@ from itsdangerous import BadSignature, URLSafeTimedSerializer
 from ai_engine import redact
 from ai_examples import EXPECTED_VALUES, invalidate_decisions, validate_approval
 from ai_training import FINISHED, question_groups
+from ai_moderation import MODERATION_PRESETS, RULE_LIMIT
 from models import AIAgent, AIDecision, AIExample, AIMessage, AIModerationRule, db
 from web.routes.assistant import assistant_bp, fail
 from web.routes.assistant_examples import ensure_agent
@@ -129,6 +130,34 @@ def teach(agent_id, decision_id):
     return redirect(url_for('assistant.edit', agent_id=agent_id, tab='training'))
 
 
+@assistant_bp.post('/<int:agent_id>/moderation/presets')
+def install_presets(agent_id):
+    agent = AIAgent.query.get_or_404(agent_id)
+    try:
+        ensure_editable(agent)
+        rows = AIModerationRule.query.filter_by(agent_id=agent.id).all()
+        installed = {row.preset_key for row in rows}
+        missing = {key: preset for key, preset in MODERATION_PRESETS.items() if key not in installed}
+        if len(rows) + len(missing) > RULE_LIMIT:
+            raise ValueError(f'Освободите место для {len(missing)} правил. Лимит: {RULE_LIMIT} на чат')
+        enable = request.form.get('enable_presets') == 'on'
+        to_enable = [row for row in rows if enable and row.preset_key in MODERATION_PRESETS and not row.enabled]
+        db.session.add_all(AIModerationRule(agent_id=agent.id, preset_key=key, enabled=enable, **preset)
+                           for key, preset in missing.items())
+        for row in to_enable:
+            row.enabled = True
+        if to_enable or (enable and missing):
+            invalidate_decisions(agent)
+        if missing or to_enable:
+            db.session.commit()
+            flash('Готовые правила включены для этого чата.' if enable else 'Готовые правила добавлены выключенными.', 'success')
+        else:
+            flash('Готовые правила уже добавлены', 'info')
+    except Exception as exc:
+        fail(exc)
+    return redirect(url_for('assistant.edit', agent_id=agent_id, tab='moderation', _anchor='moderation-title'))
+
+
 @assistant_bp.post('/<int:agent_id>/moderation/add')
 @assistant_bp.post('/<int:agent_id>/moderation/<int:rule_id>')
 def save_rule(agent_id, rule_id=None):
@@ -149,8 +178,8 @@ def save_rule(agent_id, rule_id=None):
             if action not in ('DELETE', 'BAN', 'DELETE_BAN'):
                 raise ValueError('Действие правила: удаление, бан или удаление и бан')
             if not rule:
-                if AIModerationRule.query.filter_by(agent_id=agent.id).count() >= 20:
-                    raise ValueError('Не больше 20 правил на чат')
+                if AIModerationRule.query.filter_by(agent_id=agent.id).count() >= RULE_LIMIT:
+                    raise ValueError(f'Не больше {RULE_LIMIT} правил на чат')
                 rule = AIModerationRule(agent_id=agent.id)
                 db.session.add(rule)
             rule.title, rule.example, rule.guidance = field('title', 100), field('example', 800), field('guidance', 600)
