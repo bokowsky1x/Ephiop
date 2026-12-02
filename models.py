@@ -259,6 +259,7 @@ class TargetEntity(db.Model):
 class AIAgent(db.Model):
     __tablename__ = 'ai_agents'
     id = db.Column(db.Integer, primary_key=True)
+    shared_agent_id = db.Column(db.Integer, db.ForeignKey('ai_agents.id'), nullable=True, index=True)
     account_id = db.Column(db.Integer, db.ForeignKey('accounts.id'), nullable=True)
     account = db.relationship('Account', backref='ai_agents')
     name = db.Column(db.String(100), nullable=False)
@@ -285,6 +286,7 @@ class AIAgent(db.Model):
     support_contact = db.Column(db.String(200), default='support@betjam.com', nullable=False)
     support_text = db.Column(db.Text, default='', nullable=False)
     manager_verification_text = db.Column(db.Text, default='', nullable=False)
+    bonus_help_text = db.Column(db.Text, default='', nullable=False)
     privacy_text = db.Column(db.Text, default='', nullable=False)
     scam_detection = db.Column(db.Boolean, default=True, nullable=False)
     allow_delete = db.Column(db.Boolean, default=False, nullable=False)

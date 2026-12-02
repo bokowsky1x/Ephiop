@@ -13,7 +13,7 @@ from ai_links import embedded_links
 LANGUAGES = (*LANGUAGE_LABELS, 'MIXED', 'UNKNOWN')
 INTENTS = ('GREETING', 'CASUAL_CHAT', 'FOOTBALL_DISCUSSION', 'POST_DISCUSSION', 'INFORMATION',
            'PROMO_INFO_REQUEST', 'BONUS_INFO_REQUEST', 'FREE_SPIN_INFO_REQUEST', 'WAGERING_INFO_REQUEST',
-           'PROMO_CODE_INFO', 'CONTEST_INFO_REQUEST', 'RESULT_INFO_REQUEST', 'HOW_TO_REGISTER',
+           'PROMO_CODE_INFO', 'BONUS_HELP', 'CONTEST_INFO_REQUEST', 'RESULT_INFO_REQUEST', 'HOW_TO_REGISTER',
            'GAMBLING_INSTRUCTIONS', 'DEPOSIT_PROBLEM', 'WITHDRAWAL_PROBLEM', 'BALANCE_PROBLEM',
            'ACCOUNT_PROBLEM', 'TECHNICAL_PROBLEM', 'SUPPORT_REQUEST', 'MANAGER_VERIFICATION', 'COMPLAINT', 'PERSONAL_DATA',
            'PAYMENT_DATA', 'IDENTITY_DOCUMENT', 'SCAM', 'FAKE_AGENT', 'FAKE_SUPPORT', 'SPAM',
@@ -174,18 +174,23 @@ def analysis_resources(profile='ethiopia'):
     return values[0], slang
 
 
-def check_image_payment(result, message):
+def check_image_evidence(result, message):
     evidence = result.pop('payment_evidence', None)
     if evidence not in IMAGE_PAYMENT_EVIDENCE:
         raise AnalysisError('AI не указал, на чём основано решение по платёжному изображению')
     classification, intent = result['classification'], result['intent']
+    has_caption = has_language_hint(re.sub(r'(?<!\w)#[\w-]+', '', message))
+    if intent == 'BONUS_HELP' and classification == 'SAFE' and evidence in ('GAME_RESULT', 'PAYMENT_RECORD') and not has_caption:
+        result.update(intent='SIMPLE_REACTION', action='IGNORE', reply='', reason='В сообщении нет запроса о бонусе',
+                      fact_ids=[], rule_ids=[])
+        return
     if classification in ('PERSONAL_DATA', 'IDENTITY_DOCUMENT'):
         return
     if classification not in ('PAYMENT_DATA', 'PAYMENT_SCREENSHOT') and intent not in SUPPORT_INTENTS | {'PAYMENT_DATA'}:
         return
     if evidence == 'PAYMENT_RECORD':
         return
-    if evidence == 'MESSAGE_TEXT' and has_language_hint(re.sub(r'(?<!\w)#[\w-]+', '', message)):
+    if evidence == 'MESSAGE_TEXT' and has_caption:
         return
     if evidence == 'GAME_RESULT':
         result.update(intent='SIMPLE_REACTION', classification='SAFE', action='IGNORE', reply='',
@@ -220,5 +225,5 @@ async def analyze(app, payload, image=None):
         if not isinstance(result[key], list) or len(result[key]) > 3 or any(type(value) is not int for value in result[key]):
             raise AnalysisError('AI вернул неверные ссылки на источники или правила')
     if image:
-        check_image_payment(result, payload.get('message') or '')
+        check_image_evidence(result, payload.get('message') or '')
     return result

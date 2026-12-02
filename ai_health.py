@@ -5,8 +5,9 @@ from telethon import errors
 from sqlalchemy.orm import load_only
 
 from ai_engine import AnalysisError, analysis_resources
-from models import AIDecision, AIExample, AIModerationRule
+from models import AIDecision, AIExample
 from ai_locales import LANGUAGE_LABELS, NOTICE_LANGUAGES
+from ai_moderation import moderation_rules
 from ai_queue import queue_status
 
 
@@ -61,10 +62,10 @@ def checks(app, agent, telegram=None):
         f'Разрешена; порог {agent.ban_confidence:.2f}. Нужны включённое правило BAN или DELETE_BAN, право Telegram и проверка автора. '
         + ('Автоматически в AUTO.' if agent.mode == 'AUTO' else 'Автоматически не выполняется в этом режиме.')
         if agent.allow_ban else 'Выключена. Примеры правил не включают бан сами по себе'))
-    enabled_rules = AIModerationRule.query.filter_by(agent_id=agent.id, enabled=True).all()
+    enabled_rules = moderation_rules(agent.id)
     rows.append(check_row('rules', 'Правила сообщества', 'ok' if enabled_rules else 'warning',
-        f"Включено {len(enabled_rules)}: удаление {sum(rule.action in ('DELETE', 'DELETE_BAN') for rule in enabled_rules)}, "
-        f"бан {sum(rule.action in ('BAN', 'DELETE_BAN') for rule in enabled_rules)}. Разрешения и права проверяются отдельно."))
+        f"Включено {len(enabled_rules)}: удаление {sum(rule['action'] in ('DELETE', 'DELETE_BAN') for rule in enabled_rules)}, "
+        f"бан {sum(rule['action'] in ('BAN', 'DELETE_BAN') for rule in enabled_rules)}. Разрешения и права проверяются отдельно."))
     fresh = bool(telegram and telegram.get('revision') == agent.revision and
                  telegram.get('account_id') == agent.account_id and
                  telegram.get('created_at') == agent.created_at.isoformat() and

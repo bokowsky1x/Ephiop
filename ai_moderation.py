@@ -60,6 +60,11 @@ def moderation_rules(agent_id):
     rows = AIModerationRule.query.filter_by(agent_id=agent_id, enabled=True).order_by(AIModerationRule.id).limit(RULE_LIMIT).all()
     rules = [rule_payload(row) for row in rows]
     agent = db.session.get(AIAgent, agent_id)
+    if agent and agent.shared_agent_id:
+        shared_rules = AIModerationRule.query.filter_by(agent_id=agent.shared_agent_id, enabled=True).filter(
+            db.or_(AIModerationRule.preset_key.is_(None), AIModerationRule.preset_key != CHAT_SPAM_PRESET)
+        ).order_by(AIModerationRule.id).limit(RULE_LIMIT).all()
+        rules.extend(rule_payload(row) for row in shared_rules)
     if agent and agent.project_name and agent.project_moderation_action in ('DELETE', 'DELETE_BAN'):
         rules.append(dict(
             id=PROJECT_RULE_ID, title='Упоминания других проектов', action=agent.project_moderation_action,

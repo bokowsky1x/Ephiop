@@ -4,10 +4,11 @@
 {% block head %}<link rel="stylesheet" href="{{ url_for('static', filename='css/assistant.css') }}">{% endblock %}
 {% block content %}
 {% set work_tabs = ('review', 'training', 'journal', 'queue', 'deleted', 'scam') %}
-{% set settings_tabs = ('settings', 'dialogue', 'scenarios', 'moderation', 'knowledge', 'advanced', 'diagnostics') %}
+{% set settings_tabs = ('settings', 'chats', 'dialogue', 'scenarios', 'moderation', 'knowledge', 'advanced', 'diagnostics') %}
 <div class="d-flex flex-wrap align-items-center gap-2 mb-3">
   <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('assistant.index') }}"><i class="bi bi-arrow-left me-1"></i>Все агенты</a>
   <span class="badge bg-{{ 'secondary' if agent.mode == 'OFF' else 'warning text-dark' if agent.mode == 'AUTO' else 'primary' }}">{{ mode_labels[agent.mode] }}</span>
+  <a class="small text-secondary" href="{{ url_for('assistant.edit', agent_id=agent.id, tab='chats') }}">{{ language_labels.get(agent.fallback_language, agent.fallback_language) }} · {{ agent.chat_id }}</a>
   <a class="small {{ 'text-success' if connected else 'text-secondary' }}" href="{{ url_for('assistant.edit', agent_id=agent.id, tab='diagnostics') }}"><i class="bi bi-{{ 'check-circle' if connected else 'cloud-slash' }} me-1"></i>{{ 'Telegram подключён' if connected else 'Telegram не подключён' }}</a>
   {% if agent.mode != 'OFF' %}
   <form class="ms-md-auto" method="post" action="{{ url_for('assistant.stop', agent_id=agent.id) }}">
@@ -38,15 +39,38 @@
 {% elif tab in settings_tabs %}
 <div class="agent-settings-grid">
   <nav class="agent-links agent-settings-menu" aria-label="Разделы настроек">
-    {% for key, label, icon in [('settings','Подключение','plug'), ('dialogue','Диалоги','chat-dots'), ('scenarios','Поддержка','headset'), ('moderation','Модерация','shield-check'), ('knowledge','Источники','book'), ('advanced','Дополнительно','toggles'), ('diagnostics','Диагностика','activity')] %}
+    {% for key, label, icon in [('settings','Подключение','plug'), ('chats','Чаты','chat-square-text'), ('dialogue','Диалоги','chat-dots'), ('scenarios','Поддержка','headset'), ('moderation','Модерация','shield-check'), ('knowledge','Источники','book'), ('advanced','Дополнительно','toggles'), ('diagnostics','Диагностика','activity')] %}
     <a class="{{ 'active' if tab == key }}" href="{{ url_for('assistant.edit', agent_id=agent.id, tab=key) }}"{% if tab == key %} aria-current="page"{% endif %}><i class="bi bi-{{ icon }} me-1"></i>{{ label }}</a>
     {% endfor %}
   </nav>
   <div class="agent-settings-content">
     {% if tab == 'diagnostics' %}
       {% include '_assistant_diagnostics.html' %}
+    {% elif tab == 'chats' %}
+      <h2 class="fs-5 mb-3">Чаты агента</h2>
+      <div class="list-group mb-4">
+      {% for chat in [primary_agent] + linked_chats %}
+        <a class="list-group-item list-group-item-action d-flex flex-wrap justify-content-between align-items-center gap-2" href="{{ url_for('assistant.edit', agent_id=chat.id, tab='settings') }}">
+          <span>{{ chat.custom_language if chat.fallback_language == 'CUSTOM' else language_labels.get(chat.fallback_language, chat.fallback_language) }} <span class="small text-secondary">{{ chat.chat_id }}{% if chat.id == primary_agent.id %} · Основной чат{% endif %}</span></span>
+          <span class="small text-secondary">{{ mode_labels[chat.mode] }}</span>
+        </a>
+      {% endfor %}
+      </div>
+      <form method="post" action="{{ url_for('assistant.attach_chat', agent_id=primary_agent.id) }}" class="row g-3" style="max-width:850px">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="agent_created_at" value="{{ primary_agent.created_at.isoformat() }}">
+        <input type="hidden" name="agent_revision" value="{{ primary_agent.revision }}">
+        <div class="col-md-4"><label for="linked-chat-id" class="form-label">ID нового чата</label><input id="linked-chat-id" class="form-control" name="chat_id" required pattern="-\d+" placeholder="-100…"></div>
+        <div class="col-md-4"><label for="linked-chat-language" class="form-label">Язык чата</label><select id="linked-chat-language" name="fallback_language" class="form-select" required><option value="">Выберите язык</option>{% for key, label in language_labels.items() %}<option value="{{ key }}">{{ label }}</option>{% endfor %}</select></div>
+        <div class="col-md-4"><label for="linked-chat-custom-language" class="form-label">Название другого языка</label><input id="linked-chat-custom-language" class="form-control" name="custom_language" maxlength="80"></div>
+        <div class="col-12"><button type="submit" class="btn btn-primary"><i class="bi bi-plus-circle me-1"></i>Добавить чат</button></div>
+      </form>
     {% elif tab == 'scenarios' %}
       {% include '_assistant_scenarios.html' %}
+    {% elif tab == 'dialogue' and agent.shared_agent_id %}
+      <h2 class="fs-5 mb-3">Диалоги</h2>
+      <p>Имя для обращения, характер и условия ответа задаются в <a href="{{ url_for('assistant.edit', agent_id=primary_agent.id, tab='dialogue') }}">диалогах основного агента</a>.</p>
+      <a class="btn btn-sm btn-outline-primary" href="{{ url_for('assistant.edit', agent_id=agent.id, tab='examples', scenario='dialogue') }}">Тест диалога в этом чате</a>
     {% elif tab == 'knowledge' %}
       <h2 class="fs-5 mb-3">Источники</h2>
       <dl class="d-flex flex-wrap gap-2 small text-secondary mb-3">
@@ -62,7 +86,7 @@
       </div>
       {% if tab == 'moderation' %}
       <details class="mb-4 border-bottom pb-3" {{ 'open' if request.method == 'POST' }}>
-        <summary class="fw-semibold">Проект, ссылки и разрешения</summary>
+        <summary class="fw-semibold">{{ 'Разрешения чата' if agent.shared_agent_id else 'Проект, ссылки и разрешения' }}</summary>
         <div class="mt-3">
       {% endif %}
       <form method="post" action="{{ url_for('assistant.edit', agent_id=agent.id) }}" class="mb-3">
@@ -73,9 +97,10 @@
         </div>
       </details>
       <div class="d-flex gap-2 flex-wrap align-items-center justify-content-between mb-3" id="moderation-title">
-        <h3 class="fs-6 mb-0">Правила сообщества</h3>
+        <h3 class="fs-6 mb-0">{{ 'Правила этого чата' if agent.shared_agent_id else 'Правила сообщества' }}</h3>
         <a class="btn btn-sm btn-outline-primary" href="{{ url_for('assistant.edit', agent_id=agent.id, tab='examples', scenario='spam') }}"><i class="bi bi-play me-1"></i>Тест на спам</a>
       </div>
+      {% if agent.shared_agent_id %}<p class="small">Общие правила, проект и белый список задаются в <a href="{{ url_for('assistant.edit', agent_id=primary_agent.id, tab='moderation') }}">модерации основного агента</a>.</p>{% endif %}
       {% include '_assistant_moderation.html' %}
       {% elif tab == 'settings' %}
       <details class="border-top pt-3 mt-4">

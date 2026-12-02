@@ -8,6 +8,7 @@ from sqlalchemy.exc import IntegrityError
 
 from ai_assistant import PROTECTED_SENDER_ROLES
 from ai_engine import redact
+from ai_examples import invalidate_decisions
 from ai_locales import LANGUAGE_LABELS, NOTICE_LANGUAGES, parse_glossary, valid_contact
 from ai_moderation import MODERATION_PRESETS, PROJECT_MODERATION_ACTIONS
 from ai_health import checks, telegram_checks
@@ -21,6 +22,11 @@ assistant_bp = Blueprint('assistant', __name__)
 MODES = ('OFF', 'OBSERVE', 'ASSIST', 'AUTO')
 FLAGS = ('consent', 'community_replies', 'support_router', 'information', 'vision', 'scam_detection', 'allow_delete', 'allow_ban', 'semantic_memory')
 DELETE_FLAGS = ('delete_personal_data', 'delete_payment_data', 'delete_identity_documents')
+SHARED_AGENT_FIELDS = (
+    'name', 'account_id', 'dialogue_alias', 'dialogue_persona', 'dialogue_enabled', 'community_replies',
+    'image_generation_enabled', 'project_name', 'project_aliases', 'project_moderation_action',
+    'block_external_links', 'allowed_links', 'training_admin_username', 'support_contact',
+)
 SETTING_FIELDS = {
     'settings': ('name', 'mode', 'account_id', 'chat_id', 'channel_id', 'consent', 'vision'),
     'dialogue': ('dialogue_enabled', 'dialogue_alias', 'dialogue_persona', 'community_replies', 'image_generation_enabled'),
@@ -61,9 +67,9 @@ def fail(exc):
 
 @assistant_bp.get('/')
 def index():
-    agents = AIAgent.query.order_by(AIAgent.id).all()
+    agents = AIAgent.query.order_by(db.func.coalesce(AIAgent.shared_agent_id, AIAgent.id), AIAgent.id).all()
     return render_template('assistant_index.html', agents=agents, csrf_token=csrf(), modes=MODES, mode_labels=MODE_LABELS,
-                           accounts=Account.query.filter_by(status='authorized').all(),
+                           accounts=Account.query.filter_by(status='authorized').all(), language_labels=LANGUAGE_LABELS,
                            connected_ids=current_app.telegram_manager.connected_accounts if current_app.telegram_manager else [])
 
 
@@ -71,7 +77,7 @@ def locale_fields(agent, data, language, mode, support_router):
     locale = {}
     for key, limit in (('language_profile', 20), ('custom_language', 80), ('language_instructions', 1500),
                        ('glossary', 4000), ('support_contact', 200), ('support_text', 500), ('privacy_text', 300),
-                       ('manager_verification_text', 500)):
+                       ('manager_verification_text', 500), ('bonus_help_text', 500)):
         default = getattr(agent, key, None)
         if default is None:
             default = 'ethiopia' if key == 'language_profile' else 'support@betjam.com' if key == 'support_contact' else ''
@@ -97,6 +103,12 @@ def locale_fields(agent, data, language, mode, support_router):
 
 
 def settings(agent, data, *, section=None):
+    if agent.shared_agent_id:
+        shared = db.session.get(AIAgent, agent.shared_agent_id)
+        data = dict(data)
+        for key in SHARED_AGENT_FIELDS:
+            value = getattr(shared, key)
+            data[key] = ('on' if value else '') if isinstance(value, bool) else str(value or '')
     name, mode = data.get('name', '').strip(), data.get('mode', '')
     if not name or len(name) > 100 or mode not in MODES:
         raise ValueError('Укажите название и режим работы')
@@ -142,6 +154,8 @@ def settings(agent, data, *, section=None):
     if language not in LANGUAGE_LABELS:
         raise ValueError('Выберите язык ответов без подписи')
     locale = locale_fields(agent, data, language, mode, flags['support_router'])
+    if agent.shared_agent_id:
+        locale['support_contact'] = shared.support_contact
     if mode == 'AUTO' and section in (None, 'settings') and data.get('auto_confirm') != 'on':
         raise ValueError('Подтвердите автоматические действия или выберите другой режим')
     if mode != 'OFF' and (not flags['consent'] or not current_app.config.get('OPENAI_API_KEY')):
@@ -209,6 +223,27 @@ def section_settings(agent, section):
     return data
 
 
+def sync_linked_chats(agent):
+    if agent.shared_agent_id:
+        return
+    shared = {key: getattr(agent, key) for key in SHARED_AGENT_FIELDS}
+    for chat in AIAgent.query.filter_by(shared_agent_id=agent.id).all():
+        updates = {key: value for key, value in shared.items() if getattr(chat, key) != value}
+        if not updates:
+            continue
+        if AIDecision.query.filter_by(agent_id=chat.id, state='RUNNING').first():
+            raise ValueError('Дождитесь завершения действия в подключённом чате')
+        if 'account_id' in updates:
+            chat.mode = 'OFF'
+        if 'training_admin_username' in updates:
+            chat.training_admin_id = agent.training_admin_id
+        if 'support_contact' in updates and len((chat.privacy_text + chat.support_text + shared['support_contact']).encode('utf-16-le')) // 2 > 750:
+            raise ValueError(f'Сократите шаблоны поддержки в чате {chat.chat_id}: вместе с контактом разрешено до 750 символов')
+        for key, value in updates.items():
+            setattr(chat, key, value)
+        invalidate_decisions(chat)
+
+
 def review_context(agent_id, query):
     category = request.args.get('category', 'all')
     if category in REVIEW_ACTIONS:
@@ -257,6 +292,7 @@ def edit(agent_id):
             if AIDecision.query.filter_by(agent_id=agent.id, state='RUNNING').first():
                 raise ValueError('Дождитесь завершения текущего действия')
             settings(agent, section_settings(agent, section) if section else request.form, section=section or None)
+            sync_linked_chats(agent)
             AIDecision.query.filter_by(agent_id=agent.id).filter(AIDecision.state.in_(('READY', 'REVIEW'))).update({'state': 'STALE'}, synchronize_session='fetch')
             db.session.commit()
             flash('Настройки сохранены', 'success')
@@ -264,7 +300,7 @@ def edit(agent_id):
         except Exception as exc:
             fail(exc)
     if tab not in ('journal', 'review', 'knowledge', 'deleted', 'scam', 'examples', 'training',
-                   'scenarios', 'moderation', 'queue', 'settings', 'diagnostics', 'advanced', 'dialogue'):
+                   'scenarios', 'moderation', 'queue', 'settings', 'diagnostics', 'advanced', 'dialogue', 'chats'):
         tab = 'review'
     query = AIDecision.query.filter_by(agent_id=agent.id)
     review_count = query.filter_by(state='REVIEW').count()
@@ -282,10 +318,13 @@ def edit(agent_id):
              .filter_by(agent_id=agent.id).group_by(AIDecision.intent).all()) if tab == 'journal' else []
     from web.routes.assistant_examples import example_context
     from web.routes.assistant_training import training_context
+    primary = db.session.get(AIAgent, agent.shared_agent_id) if agent.shared_agent_id else agent
+    linked_chats = AIAgent.query.filter_by(shared_agent_id=primary.id).order_by(AIAgent.id).all() if tab == 'chats' else []
     return render_template('assistant_edit.html', agent=agent, modes=MODES, csrf_token=csrf(), tab=tab,
         mode_labels=MODE_LABELS, action_labels=ACTION_LABELS, classification_labels=CLASSIFICATION_LABELS,
         intent_labels=INTENT_LABELS, state_labels=STATE_LABELS,
         sender_role_labels=SENDER_ROLE_LABELS, protected_sender_roles=PROTECTED_SENDER_ROLES,
+        primary_agent=primary, linked_chats=linked_chats,
         **(review_context(agent.id, query) if tab == 'review' else {}),
         **(example_context(agent) if tab == 'examples' else {}),
         **(training_context(agent, tab) if tab == 'training' else {}),
@@ -301,6 +340,51 @@ def edit(agent_id):
         health=checks(current_app, agent, session.get('assistant_checks', {}).get(str(agent.id))) if tab == 'diagnostics' else None)
 
 
+@assistant_bp.post('/<int:agent_id>/chats')
+def attach_chat(agent_id):
+    primary = AIAgent.query.get_or_404(agent_id)
+    try:
+        if (primary.shared_agent_id or request.form.get('agent_created_at') != primary.created_at.isoformat()
+                or request.form.get('agent_revision') != str(primary.revision)):
+            raise ValueError('Настройки основного агента изменились. Обновите страницу')
+        if not primary.account or primary.account.status != 'authorized':
+            raise ValueError('Выберите авторизованный Telegram-аккаунт в настройках основного агента')
+        try:
+            chat_id = str(int(request.form.get('chat_id', '0')))
+        except ValueError:
+            raise ValueError('Укажите отрицательный числовой ID чата') from None
+        if int(chat_id) >= 0 or len(chat_id) > 20:
+            raise ValueError('Укажите отрицательный числовой ID чата')
+        language = request.form.get('fallback_language', '')
+        custom_language = request.form.get('custom_language', '').strip() if language == 'CUSTOM' else ''
+        if language not in LANGUAGE_LABELS or (language == 'CUSTOM' and not 0 < len(custom_language) <= 80):
+            raise ValueError('Выберите язык чата. Для другого языка укажите его название')
+        if not AIAgent.query.filter_by(id=primary.id, revision=primary.revision, created_at=primary.created_at).update(
+                {'revision': primary.revision}, synchronize_session=False):
+            raise ValueError('Настройки основного агента изменились. Обновите страницу')
+        defaults = {key: getattr(primary, key) for key in ('vision', 'scam_detection', 'support_router', 'information',
+                    *DELETE_FLAGS, 'ban_confidence', 'reply_confidence', 'moderation_confidence', 'vision_confidence',
+                    'chat_cooldown', 'user_cooldown', 'intent_cooldown', 'fact_max_age_hours')}
+        profile = 'ethiopia' if language in ('AMHARIC', 'AMHARIC_LATIN', 'OROMO') else 'general'
+        if language == primary.fallback_language and (language != 'CUSTOM' or custom_language == primary.custom_language):
+            profile = primary.language_profile
+            defaults.update({key: getattr(primary, key) for key in ('language_instructions', 'glossary', 'privacy_text',
+                             'support_text', 'manager_verification_text', 'bonus_help_text')})
+        chat = AIAgent(shared_agent_id=primary.id, chat_id=chat_id, fallback_language=language,
+                       custom_language=custom_language, language_profile=profile,
+                       training_admin_id=primary.training_admin_id, **defaults,
+                       **{key: getattr(primary, key) for key in SHARED_AGENT_FIELDS})
+        db.session.add(chat)
+        db.session.commit()
+        flash('Чат добавлен. Выберите режим и подтвердите обработку сообщений в его настройках.', 'success')
+        return redirect(url_for('assistant.edit', agent_id=chat.id, tab='settings'))
+    except IntegrityError:
+        fail(ValueError('Для этого чата ассистент уже назначен'))
+    except Exception as exc:
+        fail(exc)
+    return redirect(url_for('assistant.edit', agent_id=agent_id, tab='chats'))
+
+
 @assistant_bp.post('/<int:agent_id>/support')
 def save_support(agent_id):
     agent = AIAgent.query.get_or_404(agent_id)
@@ -311,13 +395,16 @@ def save_support(agent_id):
         if AIDecision.query.filter_by(agent_id=agent.id, state='RUNNING').first():
             raise ValueError('Дождитесь завершения текущего действия')
         enabled = request.form.get('support_router') == 'on'
-        fields = ('support_contact', 'support_text', 'privacy_text', 'manager_verification_text')
+        fields = ('support_contact', 'support_text', 'privacy_text', 'manager_verification_text', 'bonus_help_text')
         form = {key: request.form[key] for key in fields if key in request.form}
+        if agent.shared_agent_id:
+            form['support_contact'] = db.session.get(AIAgent, agent.shared_agent_id).support_contact
         locale = locale_fields(agent, form, agent.fallback_language, agent.mode, enabled)
         updates = {key: locale[key] for key in fields} | {'support_router': enabled}
         if any(getattr(agent, key) != value for key, value in updates.items()):
             for key, value in updates.items():
                 setattr(agent, key, value)
+            sync_linked_chats(agent)
             agent.revision += 1
             AIDecision.query.filter_by(agent_id=agent.id).filter(AIDecision.state.in_(('READY', 'REVIEW'))).update(
                 {'state': 'STALE', 'result': 'Настройки поддержки изменились. Нужен новый анализ'}, synchronize_session='fetch')
@@ -380,6 +467,8 @@ def delete_assignment(agent_id, created_at=None):
     if not AIAgent.query.filter_by(id=agent_id, revision=revision, mode='OFF').filter(
             ~AIAgent.id.in_(running_examples)).update({'revision': revision}, synchronize_session='fetch'):
         raise ValueError('Назначение изменилось или выполняется тестовый анализ')
+    if AIAgent.query.filter_by(shared_agent_id=agent_id).first():
+        raise ValueError('У основного агента есть подключённые чаты. Управляйте ими в разделе «Чаты»')
     fact_ids = db.session.query(AIFact.id).filter_by(agent_id=agent_id)
     AIFactHistory.query.filter(AIFactHistory.fact_id.in_(fact_ids)).delete(synchronize_session='fetch')
     AIFact.query.filter_by(agent_id=agent_id).update({'related_id': None}, synchronize_session='fetch')

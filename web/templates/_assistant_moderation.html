@@ -8,6 +8,7 @@
   <div class="col-12"><div class="form-check"><input id="rule-anonymized-{{ suffix }}" name="anonymized" type="checkbox" class="form-check-input" required><label for="rule-anonymized-{{ suffix }}" class="form-check-label">Пример и пояснение не содержат личных данных</label></div></div>
 {% endmacro %}
 <div class="d-flex gap-2 flex-wrap mb-4"><span class="badge bg-{{ 'warning text-dark' if agent.allow_delete else 'secondary' }}">Удаление: {{ 'разрешено' if agent.allow_delete else 'выключено' }}</span><span class="badge bg-{{ 'danger' if agent.allow_ban else 'secondary' }}">Бан: {{ 'разрешён' if agent.allow_ban else 'выключен' }}</span></div>
+{% if not agent.shared_agent_id %}
 <section class="border-bottom pb-3 mb-4" aria-labelledby="preset-rules-title">
   <h3 id="preset-rules-title" class="fs-6 fw-semibold">Готовые правила</h3>
   <ul class="small mb-3">
@@ -27,6 +28,7 @@
   </form>
   {% else %}<div class="small text-secondary">Готовые правила включены</div>{% endif %}
 </section>
+{% endif %}
 <section class="border-bottom pb-4 mb-4"><details><summary class="fw-semibold">Новое правило с примером</summary><form method="post" action="{{ url_for('assistant.save_rule', agent_id=agent.id) }}" class="row g-3 mt-1" style="max-width:1000px"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="agent_created_at" value="{{ agent.created_at.isoformat() }}">{{ rule_fields(none, 'new') }}<div class="col-12"><button class="btn btn-primary"><i class="bi bi-plus-circle me-1"></i>Добавить правило</button></div></form></details></section>
 {% for rule in moderation_rules %}
 <section class="border-bottom pb-4 mb-4">

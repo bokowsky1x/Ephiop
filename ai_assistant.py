@@ -23,6 +23,10 @@ from models import Account, AIAgent, AIDecision, AIFact, AIMessage, AIUserContex
 INFO_INTENTS = {'INFORMATION', 'POST_DISCUSSION', 'PROMO_INFO_REQUEST', 'BONUS_INFO_REQUEST',
                 'FREE_SPIN_INFO_REQUEST', 'WAGERING_INFO_REQUEST', 'PROMO_CODE_INFO', 'CONTEST_INFO_REQUEST', 'RESULT_INFO_REQUEST'}
 SCAM_INTENTS = {'SCAM', 'FAKE_AGENT', 'FAKE_SUPPORT'}
+SUPPORT_TEMPLATES = {
+    'MANAGER_VERIFICATION': 'manager_verification_text',
+    'BONUS_HELP': 'bonus_help_text',
+}
 SENSITIVE = {'PERSONAL_DATA', 'PAYMENT_DATA', 'IDENTITY_DOCUMENT'}
 MODERATION_ACTIONS = frozenset(('DELETE', 'BAN', 'DELETE_BAN'))
 PROTECTED_SENDER_ROLES = frozenset(('OWNER', 'ADMIN', 'MODERATOR', 'ANONYMOUS_ADMIN', 'OWN_ACCOUNT'))
@@ -103,14 +107,14 @@ def policy(agent, decision, facts, rules=None):
             return 'REVIEW', 'Изображение требует проверки: Vision отключён'
         if decision.action == 'DELETE' and (not agent.allow_delete or not getattr(agent, DELETE_FLAGS[decision.classification])):
             decision.action = 'WARN'
-    if decision.intent == 'MANAGER_VERIFICATION':
+    if template_field := SUPPORT_TEMPLATES.get(decision.intent):
         decision.reply = ''
         if decision.action != 'REPLY' or decision.classification != 'SAFE' or decision.confidence < agent.reply_confidence:
-            return 'REVIEW', 'Уточните запрос о проверке менеджера'
-        decision.reply = agent.manager_verification_text
+            return 'REVIEW', 'Уточните запрос участника'
+        decision.reply = getattr(agent, template_field)
         if not decision.reply:
-            return 'REVIEW', 'Задайте шаблон проверки менеджера в настройках поддержки'
-        return 'READY', 'Подготовлен ответ из шаблона проверки менеджера'
+            return 'REVIEW', 'Задайте шаблон для этого сценария в настройках поддержки'
+        return 'READY', 'Подготовлен ответ из шаблона поддержки'
     if decision.intent in {'HOW_TO_REGISTER', 'GAMBLING_INSTRUCTIONS', 'UNKNOWN'}:
         return 'REVIEW', 'Требуется ответ человека'
     if decision.action in {'HUMAN_REVIEW', 'ESCALATE', 'MODERATE'}:
@@ -563,7 +567,7 @@ class AIAssistant:
             if decision.sender_role in PROTECTED_SENDER_ROLES and decision.action in MODERATION_ACTIONS:
                 decision.state, decision.result = 'REVIEW', STAFF_REVIEW
             decision.training_needed = decision.state == 'REVIEW' and decision.result != STAFF_REVIEW
-            if decision.intent not in SUPPORT_INTENTS | SENSITIVE | {'MANAGER_VERIFICATION'}:
+            if decision.intent not in SUPPORT_INTENTS and decision.intent not in SENSITIVE and decision.intent not in SUPPORT_TEMPLATES:
                 decision.reply = redact(decision.reply, 1000)
             if decision.intent in SENSITIVE or decision.classification in SENSITIVE:
                 record.text = '[PRIVATE MESSAGE]'

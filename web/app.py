@@ -30,6 +30,9 @@ def create_app(telegram_manager=None):
         if 'fallback_language' not in {column['name'] for column in inspect(db.engine).get_columns('ai_agents')}:
             db.session.execute(text("ALTER TABLE ai_agents ADD COLUMN fallback_language VARCHAR(30) NOT NULL DEFAULT 'AMHARIC'"))
         agent_columns = {column['name'] for column in inspect(db.engine).get_columns('ai_agents')}
+        if 'shared_agent_id' not in agent_columns:
+            db.session.execute(text('ALTER TABLE ai_agents ADD COLUMN shared_agent_id INTEGER REFERENCES ai_agents (id)'))
+        db.session.execute(text('CREATE INDEX IF NOT EXISTS ix_ai_agents_shared_agent_id ON ai_agents (shared_agent_id)'))
         for name in ('delete_personal_data', 'delete_payment_data', 'delete_identity_documents'):
             if name not in agent_columns:
                 db.session.execute(text(f'ALTER TABLE ai_agents ADD COLUMN {name} BOOLEAN NOT NULL DEFAULT 1'))
@@ -54,6 +57,7 @@ def create_app(telegram_manager=None):
             'support_contact': "VARCHAR(200) NOT NULL DEFAULT 'support@betjam.com'",
             'support_text': "TEXT NOT NULL DEFAULT ''",
             'manager_verification_text': "TEXT NOT NULL DEFAULT ''",
+            'bonus_help_text': "TEXT NOT NULL DEFAULT ''",
             'privacy_text': "TEXT NOT NULL DEFAULT ''",
         }.items():
             if name not in agent_columns:

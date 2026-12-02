@@ -367,7 +367,10 @@ class ExampleTests(unittest.TestCase):
         from config import Config
         from web.app import create_app
         with patch.object(Config, 'DATABASE_URL', 'sqlite:///' + (Path(self.temp.name) / 'migration.db').as_posix()):
-            old = create_app()
+            agent_table = AIAgent.__table__
+            legacy_constraints = {constraint for constraint in agent_table.constraints if 'shared_agent_id' not in constraint.columns}
+            with patch.object(agent_table, 'constraints', legacy_constraints):
+                old = create_app()
             with old.app_context():
                 agent = AIAgent(name='Legacy', chat_id='-1001')
                 db.session.add(agent)
@@ -378,8 +381,10 @@ class ExampleTests(unittest.TestCase):
                 db.session.add(AIReplayRun(example_id=example.id, request_token='x', agent_revision=0,
                     knowledge_revision=0, prompt_version='old', model='test'))
                 db.session.commit()
+                db.session.execute(text('DROP INDEX ix_ai_agents_shared_agent_id'))
+                db.session.execute(text('ALTER TABLE ai_agents DROP COLUMN shared_agent_id'))
                 for column in ('language_profile', 'custom_language', 'language_instructions', 'glossary',
-                               'support_contact', 'support_text', 'manager_verification_text', 'privacy_text', 'dialogue_enabled',
+                               'support_contact', 'support_text', 'manager_verification_text', 'bonus_help_text', 'privacy_text', 'dialogue_enabled',
                                'dialogue_alias', 'dialogue_persona', 'block_external_links', 'allowed_links',
                                'project_name', 'project_aliases', 'project_moderation_action'):
                     db.session.execute(text(f'ALTER TABLE ai_agents DROP COLUMN {column}'))
@@ -400,10 +405,12 @@ class ExampleTests(unittest.TestCase):
                     self.assertEqual(agent.language_profile, 'ethiopia')
                     self.assertEqual(agent.support_contact, 'support@betjam.com')
                     self.assertEqual(agent.manager_verification_text, '')
+                    self.assertEqual(agent.bonus_help_text, '')
                     self.assertFalse(agent.allow_delete)
                     self.assertFalse(agent.dialogue_enabled)
                     self.assertFalse(agent.block_external_links)
                     self.assertEqual((agent.project_name, agent.project_moderation_action), ('', 'OFF'))
+                    self.assertIsNone(agent.shared_agent_id)
                     self.assertEqual(AIReplayRun.query.one().state, 'ERROR')
                     self.assertFalse(AIExample.query.one().running)
                     self.assertFalse(AIExample.query.one().addressed_to_agent)

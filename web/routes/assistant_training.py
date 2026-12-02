@@ -118,7 +118,7 @@ def teach(agent_id, decision_id):
             if not claimed:
                 raise ValueError('Этот вопрос уже обработан или заменён новым сообщением')
         if artifact:
-            invalidate_decisions(agent)
+            invalidate_decisions(agent, include_linked_chats=is_rule)
             db.session.add(artifact)
         db.session.commit()
         flash(('Правило сохранено в разделе «Модерация». Разрешения удаления и бана не изменялись. '
@@ -147,7 +147,7 @@ def install_presets(agent_id):
         for row in to_enable:
             row.enabled = True
         if to_enable or (enable and missing):
-            invalidate_decisions(agent)
+            invalidate_decisions(agent, include_linked_chats=True)
         if missing or to_enable:
             db.session.commit()
             flash('Готовые правила включены для этого чата.' if enable else 'Готовые правила добавлены выключенными.', 'success')
@@ -184,7 +184,7 @@ def save_rule(agent_id, rule_id=None):
                 db.session.add(rule)
             rule.title, rule.example, rule.guidance = field('title', 100), field('example', 800), field('guidance', 600)
             rule.action, rule.enabled = action, request.form.get('enabled') == 'on'
-        invalidate_decisions(agent)
+        invalidate_decisions(agent, include_linked_chats=True)
         db.session.commit()
         flash('Правила обновлены. Разрешения удаления и бана не изменялись.', 'success')
     except Exception as exc:

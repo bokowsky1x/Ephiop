@@ -38,6 +38,7 @@ INTENT_LABELS = {
     'BALANCE_PROBLEM': 'Вопрос о балансе', 'ACCOUNT_PROBLEM': 'Проблема с аккаунтом',
     'SUPPORT_REQUEST': 'Обращение в поддержку', 'TECHNICAL_PROBLEM': 'Техническая проблема',
     'MANAGER_VERIFICATION': 'Проверка менеджера',
+    'BONUS_HELP': 'Помощь с бонусом или промокодом',
     'COMPLAINT': 'Жалоба', 'HOW_TO_REGISTER': 'Регистрация',
     'INFORMATION': 'Справочный вопрос', 'GAMBLING_INSTRUCTIONS': 'Вопрос о правилах игры',
     'BONUS_INFO_REQUEST': 'Вопрос о бонусе', 'FREE_SPIN_INFO_REQUEST': 'Вопрос о фриспинах',
@@ -83,6 +84,12 @@ SCENARIO_EXAMPLES = {
         text='Мне в личку написал человек и представился вашим менеджером. Это настоящий менеджер?',
         reply_context='',
         expected={'intent': 'MANAGER_VERIFICATION', 'classification': 'SAFE', 'action': 'REPLY'},
+    ),
+    'bonus': dict(
+        title='Бонус по промокоду',
+        text='Я получил бонус по промокоду. Где посмотреть условия отыгрыша?',
+        reply_context='',
+        expected={'intent': 'BONUS_HELP', 'classification': 'SAFE', 'action': 'REPLY'},
     ),
     'spam': dict(
         title='Инвестиционный спам',

@@ -439,6 +439,39 @@ class AssistantTests(unittest.TestCase):
         self.assertEqual(self.latest().state, 'REVIEW')
         self.assertFalse(self.telegram.deleted or self.telegram.sent)
 
+    def test_saved_bonus_template_is_used_for_a_promo_code_question(self):
+        self.setup_agent(mode='AUTO', fallback_language='RUSSIAN')
+        path = f'/assistant/{self.agent.id}'
+        page = self.client.get(path, query_string={'tab': 'scenarios'}).get_data(as_text=True)
+        self.assertIn('name="bonus_help_text"', page)
+        self.assertIn('scenario=bonus', page)
+        question = decision_result(language='RUSSIAN', intent='BONUS_HELP', reply='Непроверенные условия акции')
+        self.handle(self.event(message(1, 'Как отыграть бонус по промокоду?')), question)
+        self.assertEqual(self.latest().state, 'REVIEW')
+        self.assertEqual(self.latest().reply, '')
+        template = 'Условия отыгрыша указаны в официальных правилах акции.'
+        response = self.client.post(path + '/support', data=dict(csrf_token=self.csrf,
+            agent_created_at=self.agent_created_at, agent_revision=str(self.agent.revision), bonus_help_text=template))
+        self.assertIn('tab=scenarios#support', response.location)
+        self.handle(self.event(message(2, 'Как отыграть промокод?')), question)
+        self.assertEqual(self.latest().state, 'SENT')
+        self.assertEqual(self.telegram.sent[0][1], template)
+        self.assertEqual(self.telegram.sent[0][2]['reply_to'], 2)
+
+    def test_bonus_help_distinguishes_bonus_screenshot_from_game_result_and_payment_record(self):
+        self.setup_agent(mode='AUTO', vision=True, bonus_help_text='Сверьте условия в правилах акции.')
+        for message_id, (evidence, expected) in enumerate((('GAME_RESULT', 'IGNORED'), ('PAYMENT_RECORD', 'IGNORED'),
+                                                          ('OTHER', 'SENT')), 1):
+            with self.subTest(evidence=evidence):
+                event = self.event(message(message_id, '#охота' if message_id == 1 else '', photo=SimpleNamespace(id=10)))
+                result = decision_result(intent='BONUS_HELP', payment_evidence=evidence, reply='Модель не знает условия')
+                with patch('ai_assistant.image_content', new=AsyncMock(return_value={'type': 'input_image'})), \
+                        patch('ai_engine.ask', new=AsyncMock(return_value=result)):
+                    asyncio.run(self.assistant.handle_message(self.account_id, self.telegram, event))
+                self.assertEqual(self.latest().state, expected)
+        self.assertEqual([item[1] for item in self.telegram.sent], ['Сверьте условия в правилах акции.'])
+        self.assertEqual(self.telegram.sent[0][2]['reply_to'], 3)
+
     def test_health_reports_resources_offline_and_last_failure(self):
         self.setup_agent()
         self.manager.clients.clear()
@@ -626,6 +659,59 @@ class AssistantTests(unittest.TestCase):
         self.assertEqual((two['project']['name'], two['project']['allowed_links']), ('Project Two', ['two.example']))
         self.assertEqual([rule['action'] for rule in one['moderation_rules']], ['DELETE'])
         self.assertEqual(two['moderation_rules'], [])
+
+    def test_one_agent_uses_shared_settings_and_separate_chat_languages(self):
+        self.setup_agent(mode='OBSERVE', fallback_language='RUSSIAN', project_name='Project A', dialogue_enabled=True,
+                         dialogue_alias='Арни', dialogue_persona='Исходный характер', manager_verification_text='Русский шаблон',
+                         bonus_help_text='Шаблон бонусов на русском')
+        primary_path = f'/assistant/{self.agent.id}'
+        rule = AIModerationRule(agent_id=self.agent.id, title='Общее правило', example='Спам', guidance='Удалять рекламу',
+                                action='DELETE', enabled=True)
+        db.session.add(rule)
+        db.session.commit()
+        self.assertIn('ID нового чата', self.client.get(primary_path + '?tab=chats').get_data(as_text=True))
+        primary_form = dict(csrf_token=self.csrf, agent_created_at=self.agent_created_at,
+                            agent_revision=str(self.agent.revision))
+        added = self.client.post(primary_path + '/chats', data={**primary_form, 'chat_id': '-100777', 'fallback_language': 'ENGLISH'})
+        db.session.expire_all()
+        second = AIAgent.query.filter_by(shared_agent_id=self.agent.id).one()
+        path = f'/assistant/{second.id}'
+        self.assertTrue(added.location.endswith(path + '?tab=settings'))
+        self.assertEqual((second.account_id, second.mode, second.consent), (self.account_id, 'OFF', False))
+        self.assertEqual((second.fallback_language, second.manager_verification_text, second.bonus_help_text), ('ENGLISH', '', ''))
+        page = self.client.get(path + '?tab=chats').get_data(as_text=True)
+        for label in ('Русский', 'Английский', '-100123', '-100777'):
+            self.assertIn(label, page)
+        self.client.post(primary_path + '/chats', data={**primary_form, 'chat_id': '-100777', 'fallback_language': 'OROMO'})
+        self.assertEqual(AIAgent.query.count(), 2)
+        changed = self.client.post(primary_path, data={**primary_form, 'section': 'dialogue', 'dialogue_enabled': 'on',
+            'dialogue_alias': 'Арни', 'dialogue_persona': 'Спокойный характер'})
+        self.assertIn('tab=dialogue', changed.location)
+        db.session.expire_all()
+        activated = self.client.post(path, data=dict(csrf_token=self.csrf, agent_created_at=second.created_at.isoformat(),
+            agent_revision=str(second.revision), section='settings', mode='OBSERVE', consent='on', name='Другой агент'))
+        self.assertIn('tab=settings', activated.location)
+        db.session.expire_all()
+        self.assertEqual(second.name, self.agent.name)
+        ignored = decision_result(intent='SIMPLE_REACTION', action='IGNORE', reply='')
+        self.handle(self.event(message(1, 'Реплика первого чата')), ignored)
+        self.handle(self.event(message(1, 'Second chat message'), chat_id=-100777), ignored)
+        for chat_id, expected_lang, context in ((-100123, 'RUSSIAN', 'Реплика первого чата'),
+                                                (-100777, 'ENGLISH', 'Second chat message')):
+            _, model = self.handle(self.event(message(2, 'Арни ты тут?'), chat_id=chat_id), ignored)
+            payload = model.call_args.args[1]
+            self.assertEqual(payload['preferred_language'], expected_lang)
+            self.assertEqual(payload['project']['name'], 'Project A')
+            self.assertEqual(payload['dialogue_persona'], 'Спокойный характер')
+            self.assertEqual([entry['id'] for entry in payload['moderation_rules']], [rule.id])
+            self.assertEqual(payload['dialogue_history'], [{'role': 'user', 'text': context}])
+        old_revision = second.revision
+        self.client.post(f'{primary_path}/moderation/{rule.id}', data={**primary_form,
+            'rule_created_at': rule.created_at.isoformat(), 'title': rule.title, 'example': rule.example,
+            'guidance': rule.guidance, 'action': rule.action, 'anonymized': 'on'})
+        db.session.expire_all()
+        self.assertEqual(second.revision, old_revision + 1)
+        self.assertEqual(AIDecision.query.filter_by(agent_id=second.id, state='STALE').count(), 2)
 
     def test_addressed_deposit_problem_still_uses_verified_support_reply(self):
         self.setup_agent(mode='AUTO', dialogue_enabled=True, dialogue_persona='Болтливый робот')

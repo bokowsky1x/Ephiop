@@ -67,9 +67,14 @@ def validate_approval(example):
         raise ValueError('Для примера с изображением добавьте обезличенное описание ситуации')
 
 
-def invalidate_decisions(agent):
+def invalidate_decisions(agent, *, include_linked_chats=False):
     agent.revision += 1
-    AIDecision.query.filter_by(agent_id=agent.id).filter(AIDecision.state.in_(('READY', 'REVIEW', 'OBSERVED'))).update(
+    affected_ids = [agent.id]
+    if include_linked_chats:
+        linked = AIAgent.query.filter_by(shared_agent_id=agent.id)
+        affected_ids.extend(chat.id for chat in linked.all())
+        linked.update({AIAgent.revision: AIAgent.revision + 1}, synchronize_session='fetch')
+    AIDecision.query.filter(AIDecision.agent_id.in_(affected_ids), AIDecision.state.in_(('READY', 'REVIEW', 'OBSERVED'))).update(
         {'state': 'STALE', 'result': 'Подтверждённые примеры изменились. Нужен новый анализ'}, synchronize_session='fetch')
 
 
