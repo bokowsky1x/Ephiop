@@ -298,6 +298,7 @@ class AIAgent(db.Model):
     project_moderation_action = db.Column(db.String(20), default='OFF', nullable=False)
     block_external_links = db.Column(db.Boolean, default=False, nullable=False)
     allowed_links = db.Column(db.Text, default='', nullable=False)
+    allowed_sender_usernames = db.Column(db.Text, default='', nullable=False)
     ban_confidence = db.Column(db.Float, default=0.98, nullable=False)
     delete_personal_data = db.Column(db.Boolean, default=True, nullable=False)
     delete_payment_data = db.Column(db.Boolean, default=True, nullable=False)

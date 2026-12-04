@@ -110,6 +110,35 @@ class LinkRuleTests(unittest.TestCase):
         self.assertEqual(state, 'STALE')
         self.assertEqual(self.telegram.deleted, [])
 
+    def test_author_allowlist_uses_verified_username_before_link_filter(self):
+        self.setup_agent(mode='AUTO', allow_delete=True, block_external_links=True)
+        path = f'/assistant/{self.agent.id}'
+        data = dict(csrf_token=self.csrf, agent_created_at=self.agent_created_at,
+                    agent_revision=str(self.agent.revision), section='moderation', allow_delete='on',
+                    block_external_links='on', allowed_sender_usernames=' @TrustedUser \ntrusteduser, @Partner ')
+        self.assertIn('tab=moderation', self.client.post(path, data=data).location)
+        db.session.expire_all()
+        self.assertEqual(self.agent.allowed_sender_usernames, 'trusteduser\npartner')
+        identities = {22: 'TrustedUser', 24: 'other_user'}
+        lookup = AsyncMock(side_effect=lambda sender: SimpleNamespace(id=sender, username=identities[sender]))
+        with patch.object(self.telegram, 'get_entity', new=lookup, create=True):
+            self.handle(self.event(helpers.message(1, 'https://external.example'), user_id=22))[1].assert_not_awaited()
+            self.assertEqual((self.latest().state, self.latest().sender_role), ('IGNORED', 'ALLOWLISTED'))
+            self.handle(self.event(helpers.message(2, '@TrustedUser https://external.example'), user_id=24))
+        self.assertEqual(self.telegram.deleted, [2])
+
+    def test_pending_delete_checks_current_username_again(self):
+        self.setup_agent(mode='ASSIST', allow_delete=True, block_external_links=True,
+                         allowed_sender_usernames='partner')
+        lookup = AsyncMock(return_value=SimpleNamespace(id=22, username='previous_name'))
+        with patch.object(self.telegram, 'get_entity', new=lookup, create=True):
+            self.handle(self.event(helpers.message(text='https://external.example')))
+            decision = self.latest()
+            self.assertEqual(decision.state, 'REVIEW')
+            lookup.return_value = SimpleNamespace(id=22, username='partner')
+            self.assertEqual(asyncio.run(self.assistant.execute(decision.id, 'DELETE')), 'IGNORED')
+        self.assertEqual(self.telegram.deleted, [])
+
     def test_allowlist_and_presets_save_without_overwriting_existing_rules(self):
         self.setup_agent()
         agent_id = self.agent.id

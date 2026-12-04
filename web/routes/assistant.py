@@ -31,7 +31,8 @@ SETTING_FIELDS = {
     'settings': ('name', 'mode', 'account_id', 'chat_id', 'channel_id', 'consent', 'vision'),
     'dialogue': ('dialogue_enabled', 'dialogue_alias', 'dialogue_persona', 'community_replies', 'image_generation_enabled'),
     'moderation': ('allow_delete', 'allow_ban', 'scam_detection', *DELETE_FLAGS, 'block_external_links', 'allowed_links',
-                   'training_admin_username', 'project_name', 'project_aliases', 'project_moderation_action'),
+                   'training_admin_username', 'project_name', 'project_aliases', 'project_moderation_action',
+                   'allowed_sender_usernames'),
     'advanced': ('fallback_language', 'language_profile', 'custom_language', 'language_instructions', 'glossary',
                  'information', 'semantic_memory', 'reply_confidence', 'moderation_confidence',
                  'vision_confidence', 'ban_confidence', 'chat_cooldown', 'user_cooldown', 'intent_cooldown', 'fact_max_age_hours'),
@@ -129,6 +130,11 @@ def settings(agent, data, *, section=None):
     flags.update({flag: data.get(flag) == 'on' for flag in DELETE_FLAGS})
     block_external_links = data.get('block_external_links', 'on' if agent.block_external_links else '') == 'on'
     allowed_links = normalize_allowlist(data.get('allowed_links', agent.allowed_links or ''))
+    usernames_text = data.get('allowed_sender_usernames', agent.allowed_sender_usernames or '')
+    usernames = list(dict.fromkeys(value.removeprefix('@').lower() for value in re.split(r'[\s,]+', usernames_text) if value))
+    if len(usernames_text) > 4000 or len(usernames) > 100 or any(
+            not re.fullmatch(r'[a-z][a-z0-9_]{0,31}', value, flags=re.ASCII) for value in usernames):
+        raise ValueError('Белый список авторов: до 100 Telegram @username латиницей, по одному на строку')
     training_admin = data.get('training_admin_username', agent.training_admin_username or '').strip().removeprefix('@').lower()
     if training_admin and not re.fullmatch(r'[a-z][a-z0-9_]{3,31}', training_admin, flags=re.ASCII):
         raise ValueError('Укажите Telegram @username администратора латинскими буквами, цифрами и подчёркиванием')
@@ -188,6 +194,7 @@ def settings(agent, data, *, section=None):
     agent.name, agent.mode, agent.chat_id, agent.channel_id, agent.account_id = name, mode, chat_id, channel_id, account.id
     agent.fallback_language = language
     agent.block_external_links, agent.allowed_links = block_external_links, allowed_links
+    agent.allowed_sender_usernames = '\n'.join(usernames)
     if training_admin != agent.training_admin_username:
         agent.training_admin_username, agent.training_admin_id = training_admin, None
     agent.project_name, agent.project_aliases, agent.project_moderation_action = project_name, '\n'.join(aliases), project_action

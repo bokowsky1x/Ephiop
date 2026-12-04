@@ -385,7 +385,7 @@ class ExampleTests(unittest.TestCase):
                 db.session.execute(text('ALTER TABLE ai_agents DROP COLUMN shared_agent_id'))
                 for column in ('language_profile', 'custom_language', 'language_instructions', 'glossary',
                                'support_contact', 'support_text', 'manager_verification_text', 'bonus_help_text', 'privacy_text', 'dialogue_enabled',
-                               'dialogue_alias', 'dialogue_persona', 'block_external_links', 'allowed_links',
+                               'dialogue_alias', 'dialogue_persona', 'block_external_links', 'allowed_links', 'allowed_sender_usernames',
                                'project_name', 'project_aliases', 'project_moderation_action'):
                     db.session.execute(text(f'ALTER TABLE ai_agents DROP COLUMN {column}'))
                 for table in ('ai_decisions', 'ai_examples'):
@@ -409,6 +409,7 @@ class ExampleTests(unittest.TestCase):
                     self.assertFalse(agent.allow_delete)
                     self.assertFalse(agent.dialogue_enabled)
                     self.assertFalse(agent.block_external_links)
+                    self.assertEqual(agent.allowed_sender_usernames, '')
                     self.assertEqual((agent.project_name, agent.project_moderation_action), ('', 'OFF'))
                     self.assertIsNone(agent.shared_agent_id)
                     self.assertEqual(AIReplayRun.query.one().state, 'ERROR')

@@ -131,6 +131,12 @@
   {{ option('allow_delete', 'Удалять сообщения', false) }}
   {{ option('allow_ban', 'Блокировать участников по правилам сообщества', false) }}
 </fieldset>
+<fieldset class="border-top mt-4 pt-3">
+  <legend class="fs-6 fw-semibold">Белый список авторов</legend>
+  <label for="agent-allowed-senders" class="form-label">Доверенные Telegram @username</label>
+  <textarea id="agent-allowed-senders" name="allowed_sender_usernames" class="form-control" rows="3" maxlength="4000" aria-describedby="agent-allowed-senders-help">{{ agent.allowed_sender_usernames if agent else '' }}</textarea>
+  <div id="agent-allowed-senders-help" class="form-text">По одному имени на строку. Агент пропускает сообщения этих участников в этом чате, включая ссылки.</div>
+</fieldset>
 {% if creating or not agent.shared_agent_id %}
 <fieldset class="border-top mt-4 pt-3">
   <legend class="fs-6 fw-semibold">Обучение из Telegram</legend>

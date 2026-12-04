@@ -256,6 +256,22 @@ class CombinedTests(unittest.TestCase):
         self.assertEqual(self.telegram.operations, [])
         self.assertFalse(AIModerationRule.query.count())
 
+    def test_spam_command_cannot_ban_or_learn_from_allowlisted_author(self):
+        self.set_training_admin()
+        self.agent.allowed_sender_usernames = 'partner'
+        db.session.commit()
+        self.telegram.get_entity.side_effect = lambda peer: (SimpleNamespace(id=45) if isinstance(peer, str)
+                                                              else SimpleNamespace(id=peer, username='partner'))
+        original_permissions = self.telegram.get_permissions
+        async def rights(chat, user):
+            return SimpleNamespace(is_creator=True) if user == 45 else await original_permissions(chat, user)
+
+        self.telegram.get_permissions = rights
+        self.event(helpers.message(text='Сообщение автора из белого списка'))
+        self.handle(self.training_command())[1].assert_not_awaited()
+        self.assertEqual((self.latest().state, self.latest().sender_role), ('IGNORED', 'ALLOWLISTED'))
+        self.assertFalse(self.telegram.operations or AIModerationRule.query.count())
+
     def test_spam_command_partial_action_does_not_teach_model(self):
         self.set_training_admin()
         original_permissions = self.telegram.get_permissions

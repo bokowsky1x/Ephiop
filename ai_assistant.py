@@ -29,8 +29,9 @@ SUPPORT_TEMPLATES = {
 }
 SENSITIVE = {'PERSONAL_DATA', 'PAYMENT_DATA', 'IDENTITY_DOCUMENT'}
 MODERATION_ACTIONS = frozenset(('DELETE', 'BAN', 'DELETE_BAN'))
-PROTECTED_SENDER_ROLES = frozenset(('OWNER', 'ADMIN', 'MODERATOR', 'ANONYMOUS_ADMIN', 'OWN_ACCOUNT'))
+PROTECTED_SENDER_ROLES = frozenset(('OWNER', 'ADMIN', 'MODERATOR', 'ANONYMOUS_ADMIN', 'OWN_ACCOUNT', 'ALLOWLISTED'))
 STAFF_REVIEW = 'Автор имеет права управления чатом. Действие передано на ручную проверку'
+ALLOWLISTED_RESULT = 'Автор в белом списке этого чата'
 SPAM_COMMAND = re.compile(r'(?:спам|/?spam)(?:\s*:\s*(.{1,300}))?', re.I)
 FINAL_STATES = {'SENT', 'DELETED', 'BANNED', 'DELETED_BANNED', 'PARTIAL', 'UNCERTAIN', 'RUNNING'}
 logger = logging.getLogger(__name__)
@@ -190,7 +191,21 @@ class AIAssistant:
         return bool(account and account.is_active and account.status == 'authorized' and client
                     and self.manager.client_connected(client) and agent.consent and agent.mode != 'OFF')
 
-    async def sender_role(self, client, chat_id, message, expected_id):
+    @staticmethod
+    async def sender_is_allowlisted(client, sender_id, usernames):
+        if not usernames or sender_id <= 0:
+            return False
+        try:
+            user = await asyncio.wait_for(client.get_entity(sender_id), 10)
+        except (AttributeError, ValueError, OSError, TimeoutError, errors.RPCError):
+            return None
+        if getattr(user, 'id', None) != sender_id:
+            return None
+        names = {str(getattr(user, 'username', None) or '').casefold()}
+        names.update(alias.username.casefold() for alias in getattr(user, 'usernames', None) or () if alias.active)
+        return not names.isdisjoint(usernames.splitlines())
+
+    async def sender_role(self, client, chat_id, message, expected_id, usernames=''):
         sender = getattr(message, 'sender_id', None)
         if type(sender) is not int or sender == 0 or str(sender) != expected_id:
             return 'UNKNOWN'
@@ -198,6 +213,11 @@ class AIAssistant:
             return 'ANONYMOUS_ADMIN' if sender == chat_id else 'CHANNEL'
         if any(sender == getattr(account, '_self_id', None) for account in self.manager.clients.values()):
             return 'OWN_ACCOUNT'
+        allowlisted = await self.sender_is_allowlisted(client, sender, usernames)
+        if allowlisted is True:
+            return 'ALLOWLISTED'
+        if allowlisted is None:
+            return 'UNKNOWN'
         try:
             rights = await asyncio.wait_for(client.get_permissions(chat_id, sender), 10)
         except Exception:
@@ -460,12 +480,18 @@ class AIAssistant:
                 db.session.commit()
                 return
             blocked_link = has_blocked_link(agent, message)
-            sender_role = await self.sender_role(client, int(agent.chat_id), message, user_id)
+            sender_role = await self.sender_role(client, int(agent.chat_id), message, user_id, agent.allowed_sender_usernames)
             db.session.expire_all()
             if decision.state != 'ANALYZING' or decision.analysis_started_at != started:
                 return
             if agent.revision != decision.agent_revision:
                 decision.state, decision.result = 'STALE', 'Настройки изменились. Анализ отменён'
+                db.session.commit()
+                return
+            if sender_role == 'ALLOWLISTED':
+                window.pop()
+                decision.sender_role, decision.action = sender_role, 'IGNORE'
+                decision.model, decision.state, decision.result = 'Белый список авторов', 'IGNORED', ALLOWLISTED_RESULT
                 db.session.commit()
                 return
             if blocked_link and not check_combined_rule:
@@ -756,8 +782,8 @@ class AIAssistant:
             if not permissions or not getattr(permissions, 'ban_users', False):
                 raise AnalysisError('У аккаунта нет права блокировать участников')
         role = None
-        if candidate in MODERATION_ACTIONS:
-            role = await self.sender_role(client, int(agent.chat_id), current, decision.user_id)
+        if candidate in MODERATION_ACTIONS or agent.allowed_sender_usernames:
+            role = await self.sender_role(client, int(agent.chat_id), current, decision.user_id, agent.allowed_sender_usernames)
         if training_command is not None:
             if not await self.training_admin_can_moderate(client, int(agent.chat_id), training_command[0]):
                 raise AnalysisError('У автора команды больше нет прав удаления и бана')
@@ -777,7 +803,16 @@ class AIAssistant:
             return decision.state
         if role is not None:
             decision.sender_role = role
-            if role != 'MEMBER' and (role != 'CHANNEL' or candidate != 'DELETE'):
+            if role == 'ALLOWLISTED':
+                decision.action, decision.state, decision.result = 'IGNORE', 'IGNORED', ALLOWLISTED_RESULT
+                decision.training_needed = False
+                db.session.commit()
+                return decision.state
+            if role == 'UNKNOWN' and agent.allowed_sender_usernames and candidate not in MODERATION_ACTIONS:
+                decision.state, decision.result = 'REVIEW', 'Белый список авторов не удалось проверить'
+                db.session.commit()
+                return decision.state
+            if candidate in MODERATION_ACTIONS and role != 'MEMBER' and (role != 'CHANNEL' or candidate != 'DELETE'):
                 decision.state = 'REVIEW'
                 decision.result = (STAFF_REVIEW if role in PROTECTED_SENDER_ROLES else
                                    'Для этого действия Telegram должен подтвердить, что автор — участник чата')
@@ -845,7 +880,8 @@ class AIAssistant:
                         warning_result = '; предупреждение не подтверждено'
                     db.session.commit()
                     current = await asyncio.wait_for(client.get_messages(int(agent.chat_id), ids=decision.message_id), 10)
-                    refreshed_role = await self.sender_role(client, int(agent.chat_id), current, decision.user_id)
+                    refreshed_role = await self.sender_role(client, int(agent.chat_id), current, decision.user_id,
+                                                            agent.allowed_sender_usernames)
                     db.session.expire_all()
                     if not current or fingerprint(current) != decision.fingerprint or not self.account_ready(agent) or agent.revision != decision.agent_revision or datetime.utcnow() - decision.created_at > max_age:
                         decision.state, decision.result = 'PARTIAL', 'Предупреждение обработано; удаление отменено: сообщение или настройки изменились'
@@ -983,6 +1019,7 @@ class AIAssistant:
             # Telegram has no atomic ban+delete; recheck before the second mutation.
             current = await asyncio.wait_for(client.get_messages(int(agent.chat_id), ids=decision.message_id), 10)
             permissions = await asyncio.wait_for(client.get_permissions(int(agent.chat_id), 'me'), 10)
+            allowlisted = await self.sender_is_allowlisted(client, int(decision.user_id), agent.allowed_sender_usernames)
             db.session.expire_all()
             record = AIMessage.query.filter_by(agent_id=agent.id, message_id=decision.message_id).first()
             if not self.account_ready(agent) or agent.revision != decision.agent_revision or datetime.utcnow() - decision.created_at > max_age:
@@ -991,6 +1028,8 @@ class AIAssistant:
                 raise AnalysisError('Исходное сообщение изменено, удалено или автор не подтверждён')
             if not permissions or not getattr(permissions, 'delete_messages', False) or not agent.allow_delete:
                 raise AnalysisError('Нет разрешения или права удаления')
+            if allowlisted is not False:
+                raise AnalysisError(ALLOWLISTED_RESULT if allowlisted else 'Белый список авторов не удалось проверить')
             decision.delete_status = 'RUNNING'
             db.session.commit()
             in_flight = 'delete'

@@ -49,6 +49,7 @@ def create_app(telegram_manager=None):
             'project_moderation_action': "VARCHAR(20) NOT NULL DEFAULT 'OFF'",
             'block_external_links': 'BOOLEAN NOT NULL DEFAULT 0',
             'allowed_links': "TEXT NOT NULL DEFAULT ''",
+            'allowed_sender_usernames': "TEXT NOT NULL DEFAULT ''",
             'ban_confidence': 'FLOAT NOT NULL DEFAULT 0.98',
             'language_profile': "VARCHAR(20) NOT NULL DEFAULT 'ethiopia'",
             'custom_language': "VARCHAR(80) NOT NULL DEFAULT ''",

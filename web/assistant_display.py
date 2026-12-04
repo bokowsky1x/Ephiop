@@ -4,6 +4,7 @@ MODE_LABELS = {
 }
 
 SENDER_ROLE_LABELS = {
+    'ALLOWLISTED': 'Автор в белом списке',
     'OWNER': 'Владелец', 'ADMIN': 'Администратор', 'MODERATOR': 'Модератор',
     'ANONYMOUS_ADMIN': 'Анонимный администратор', 'MEMBER': 'Участник',
     'CHANNEL': 'От имени канала', 'OWN_ACCOUNT': 'Аккаунт приложения', 'UNKNOWN': 'Роль не подтверждена',
