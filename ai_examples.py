@@ -10,7 +10,7 @@ from ai_engine import (ACTIONS, CLASSIFICATIONS, INTENTS, LANGUAGES, AnalysisErr
 from ai_knowledge import verified_facts
 from ai_locales import has_language_hint, locale_payload
 from ai_moderation import moderation_rules, project_payload, rule_payload, test_rule_for_agent
-from models import AIAgent, AIDecision, AIExample, AIReplayRun, db
+from models import AIAgent, AIDecision, AIExample, AIReplayRun, db, project_settings_owner
 
 EXPECTED_VALUES = dict(language=LANGUAGES, intent=INTENTS, classification=CLASSIFICATIONS,
                        action=ACTIONS, policy_state=('READY', 'REVIEW', 'IGNORED'))
@@ -152,7 +152,7 @@ async def evaluate_replay(app, run_id, created_at, snapshot):
         return
     example = db.session.get(AIExample, run.example_id)
     current = db.session.get(AIAgent, example.agent_id) if example else None
-    if not current or current.revision != run.agent_revision or current.knowledge_revision != run.knowledge_revision:
+    if not current or current.revision != run.agent_revision or project_settings_owner(current).knowledge_revision != run.knowledge_revision:
         state, summary = 'STALE', 'Настройки или источники изменились. Результат неактуален'
     run.state, run.result, run.outcome, run.completed_at = state, summary, outcome, datetime.utcnow()
     if example:

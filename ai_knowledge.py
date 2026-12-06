@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 from urllib.request import build_opener, HTTPRedirectHandler, Request
 
 from ai_engine import ask, enum, redact, schema
-from models import AIFact, AIFactHistory, db
+from models import AIFact, AIFactHistory, db, project_settings_owner
 
 STATUSES = ('UPCOMING', 'ACTIVE', 'FINISHED', 'EXPIRED', 'UNKNOWN')
 
@@ -42,6 +42,7 @@ def archive(fact):
 
 
 def verified_facts(agent, now=None):
+    agent = project_settings_owner(agent)
     now = now or datetime.utcnow()
     rows = AIFact.query.filter_by(agent_id=agent.id, approved=True, deleted=False, related_id=None).filter(
         AIFact.verified_at >= now - timedelta(hours=agent.fact_max_age_hours)

@@ -260,6 +260,8 @@ class AIAgent(db.Model):
     __tablename__ = 'ai_agents'
     id = db.Column(db.Integer, primary_key=True)
     shared_agent_id = db.Column(db.Integer, db.ForeignKey('ai_agents.id'), nullable=True, index=True)
+    inherit_project_settings = db.Column(db.Boolean, default=False, nullable=False)
+    project_chat_paused = db.Column(db.Boolean, default=False, nullable=False)
     account_id = db.Column(db.Integer, db.ForeignKey('accounts.id'), nullable=True)
     account = db.relationship('Account', backref='ai_agents')
     name = db.Column(db.String(100), nullable=False)
@@ -318,6 +320,12 @@ class AIAgent(db.Model):
     last_reply_at = db.Column(db.DateTime)
     last_error = db.Column(db.Text, default='')
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+
+def project_settings_owner(agent):
+    if getattr(agent, 'inherit_project_settings', False) and agent.shared_agent_id:
+        return db.session.get(AIAgent, agent.shared_agent_id) or agent
+    return agent
 
 
 class AIMessage(db.Model):
@@ -405,6 +413,7 @@ class AIDecision(db.Model):
     training_needed = db.Column(db.Boolean, default=False, nullable=False)
     training_status = db.Column(db.String(20), default='OPEN', nullable=False)
     has_image = db.Column(db.Boolean, default=False)
+    payment_record = db.Column(db.Boolean, default=False, nullable=False)
     has_reply = db.Column(db.Boolean, default=False, nullable=False)
     addressed_to_agent = db.Column(db.Boolean, default=False, nullable=False)
     blocked_link = db.Column(db.Boolean, default=False, nullable=False)

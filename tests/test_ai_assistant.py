@@ -539,8 +539,9 @@ class AssistantTests(unittest.TestCase):
         self.assertFalse(self.telegram.sent)
 
     def test_bonus_help_distinguishes_bonus_screenshot_from_game_result_and_payment_record(self):
-        self.setup_agent(mode='AUTO', vision=True, bonus_help_text='Сверьте условия в правилах акции.')
-        for message_id, (evidence, expected) in enumerate((('GAME_RESULT', 'IGNORED'), ('PAYMENT_RECORD', 'IGNORED'),
+        self.setup_agent(mode='AUTO', vision=True, chat_cooldown=0, user_cooldown=0,
+                         bonus_help_text='Сверьте условия в правилах акции.')
+        for message_id, (evidence, expected) in enumerate((('GAME_RESULT', 'IGNORED'), ('PAYMENT_RECORD', 'SENT'),
                                                           ('OTHER', 'SENT')), 1):
             with self.subTest(evidence=evidence):
                 event = self.event(message(message_id, '#охота' if message_id == 1 else '', photo=SimpleNamespace(id=10)))
@@ -549,8 +550,9 @@ class AssistantTests(unittest.TestCase):
                         patch('ai_engine.ask', new=AsyncMock(return_value=result)):
                     asyncio.run(self.assistant.handle_message(self.account_id, self.telegram, event))
                 self.assertEqual(self.latest().state, expected)
-        self.assertEqual([item[1] for item in self.telegram.sent], ['Сверьте условия в правилах акции.'])
-        self.assertEqual(self.telegram.sent[0][2]['reply_to'], 3)
+        self.assertIn('support@betjam.com', self.telegram.sent[0][1])
+        self.assertEqual(self.telegram.sent[1][1], 'Сверьте условия в правилах акции.')
+        self.assertEqual([item[2]['reply_to'] for item in self.telegram.sent], [2, 3])
 
     def test_health_reports_resources_offline_and_last_failure(self):
         self.setup_agent()
@@ -743,7 +745,10 @@ class AssistantTests(unittest.TestCase):
     def test_one_agent_uses_shared_settings_and_separate_chat_languages(self):
         self.setup_agent(mode='OBSERVE', fallback_language='RUSSIAN', project_name='Project A', dialogue_enabled=True,
                          dialogue_alias='Арни', dialogue_persona='Исходный характер', manager_verification_text='Русский шаблон',
-                         bonus_help_text='Шаблон бонусов на русском', subscription_promo_code='First-Code')
+                         bonus_help_text='Шаблон бонусов на русском', subscription_promo_code='First-Code',
+                         vision=True, allow_delete=True, allowed_sender_usernames='partner',
+                         support_text='Пожалуйста, обратитесь в поддержку.')
+        fact = self.fact()
         primary_path = f'/assistant/{self.agent.id}'
         rule = AIModerationRule(agent_id=self.agent.id, title='Общее правило', example='Спам', guidance='Удалять рекламу',
                                 action='DELETE', enabled=True)
@@ -757,8 +762,11 @@ class AssistantTests(unittest.TestCase):
         second = AIAgent.query.filter_by(shared_agent_id=self.agent.id).one()
         path = f'/assistant/{second.id}'
         self.assertTrue(added.location.endswith(path + '?tab=settings'))
-        self.assertEqual((second.account_id, second.mode, second.consent), (self.account_id, 'OFF', False))
-        self.assertEqual((second.fallback_language, second.manager_verification_text, second.bonus_help_text), ('ENGLISH', '', ''))
+        self.assertTrue(second.inherit_project_settings and second.vision and second.allow_delete)
+        self.assertEqual((second.account_id, second.mode, second.consent), (self.account_id, 'OBSERVE', True))
+        self.assertEqual((second.fallback_language, second.manager_verification_text, second.bonus_help_text),
+                         ('ENGLISH', 'Русский шаблон', 'Шаблон бонусов на русском'))
+        self.assertEqual((second.allowed_sender_usernames, second.channel_id), ('partner', self.agent.channel_id))
         self.assertEqual(second.subscription_promo_code, 'First-Code')
         page = self.client.get(path + '?tab=chats').get_data(as_text=True)
         for label in ('Русский', 'Английский', '-100123', '-100777'):
@@ -769,11 +777,10 @@ class AssistantTests(unittest.TestCase):
             'dialogue_alias': 'Арни', 'dialogue_persona': 'Спокойный характер'})
         self.assertIn('tab=dialogue', changed.location)
         db.session.expire_all()
-        activated = self.client.post(path, data=dict(csrf_token=self.csrf, agent_created_at=second.created_at.isoformat(),
-            agent_revision=str(second.revision), section='settings', mode='OBSERVE', consent='on', name='Другой агент'))
-        self.assertIn('tab=settings', activated.location)
-        db.session.expire_all()
-        self.assertEqual(second.name, self.agent.name)
+        page = self.client.get(path + '?tab=settings').get_data(as_text=True)
+        self.assertIn('Изменить язык этого чата', page)
+        self.assertNotIn('name="mode"', page)
+        self.telegram.get_entity = AsyncMock(return_value=SimpleNamespace(id=22, username='member'))
         ignored = decision_result(intent='SIMPLE_REACTION', action='IGNORE', reply='')
         self.handle(self.event(message(1, 'Реплика первого чата')), {**ignored, 'language': 'RUSSIAN'})
         self.handle(self.event(message(1, 'Second chat message'), chat_id=-100777), ignored)
@@ -785,6 +792,7 @@ class AssistantTests(unittest.TestCase):
             self.assertEqual(payload['project']['name'], 'Project A')
             self.assertEqual(payload['dialogue_persona'], 'Спокойный характер')
             self.assertEqual([entry['id'] for entry in payload['moderation_rules']], [rule.id])
+            self.assertEqual([entry['id'] for entry in payload['verified_facts']], [fact.id])
             self.assertEqual(payload['dialogue_history'], [{'role': 'user', 'text': context}])
         old_revision = second.revision
         self.client.post(f'{primary_path}/moderation/{rule.id}', data={**primary_form,
@@ -799,25 +807,48 @@ class AssistantTests(unittest.TestCase):
         db.session.expire_all()
         self.assertEqual(second.subscription_promo_code, 'New-Code')
 
-        child_form = dict(csrf_token=self.csrf, agent_created_at=second.created_at.isoformat(),
-                          agent_revision=str(second.revision), section='dialogue')
-        page = self.client.get(path + '?tab=dialogue').get_data(as_text=True)
-        self.assertIn('Отдельные настройки ответов для этого чата', page)
-        self.client.post(path, data={**child_form, 'dialogue_override': 'on', 'community_replies': 'on'})
-        db.session.expire_all()
-        self.assertTrue(second.dialogue_override)
-        self.assertFalse(second.dialogue_enabled)
-        self.assertTrue(second.community_replies)
         self.client.post(primary_path, data={**primary_form, 'agent_revision': str(self.agent.revision),
-            'section': 'dialogue', 'dialogue_enabled': 'on', 'dialogue_alias': 'Новое имя'})
+            'section': 'settings', 'mode': 'ASSIST', 'consent': 'on', 'vision': 'on'})
         db.session.expire_all()
-        self.assertEqual(second.dialogue_alias, 'Новое имя')
-        self.assertEqual((second.dialogue_enabled, second.community_replies), (False, True))
-        self.assertEqual((second.fallback_language, second.mode), ('ENGLISH', 'OBSERVE'))
-        self.client.post(path, data={**child_form, 'agent_revision': str(second.revision)})
+        self.assertEqual(second.mode, 'ASSIST')
+        self.handle(self.event(message(3, 'When was the event?'), chat_id=-100777),
+                    decision_result(intent='INFORMATION', fact_ids=[fact.id], reply='The event has finished.'))
+        decision = self.latest()
+        self.assertEqual(decision.state, 'REVIEW')
+        self.agent.knowledge_revision += 1
+        db.session.commit()
+        with self.assertRaisesRegex(AnalysisError, 'источники изменились'):
+            asyncio.run(self.assistant.execute(decision.id, 'REPLY'))
+
+        self.handle(self.event(message(4, 'My deposit was not credited'), chat_id=-100777),
+                    decision_result(intent='DEPOSIT_PROBLEM', reply=''))
+        decision = self.latest()
+        english = 'Please contact support. support@betjam.com'
+        with patch('ai_assistant.translate_reply', new=AsyncMock(return_value=english)) as translate:
+            self.assertEqual(asyncio.run(self.assistant.execute(decision.id, 'REPLY')), 'SENT')
+        self.assertIn('Пожалуйста, обратитесь в поддержку.', translate.call_args.args[1])
+        self.assertEqual(self.telegram.sent[-1][:2], (-100777, english))
+
+        child_form = dict(csrf_token=self.csrf, agent_created_at=second.created_at.isoformat())
+        saved = self.client.post(path, data={**child_form, 'agent_revision': str(second.revision), 'section': 'advanced',
+                                             'fallback_language': 'CUSTOM', 'custom_language': 'Финский'})
+        self.assertIn('tab=advanced', saved.location)
         db.session.expire_all()
-        self.assertFalse(second.dialogue_override)
-        self.assertEqual((second.dialogue_enabled, second.community_replies), (True, False))
+        self.assertEqual((second.fallback_language, second.custom_language), ('CUSTOM', 'Финский'))
+        self.assertEqual(second.mode, 'ASSIST')
+
+        self.client.post(path + '/stop', data=child_form)
+        db.session.expire_all()
+        self.assertTrue(second.project_chat_paused)
+        self.assertEqual((self.agent.mode, second.mode), ('ASSIST', 'OFF'))
+        form = {**child_form, 'agent_revision': str(second.revision)}
+        self.client.post(path + '/inherit', data=form)
+        db.session.expire_all()
+        self.assertFalse(second.project_chat_paused)
+        self.assertEqual(second.mode, 'ASSIST')
+        self.client.post(primary_path + '/stop', data=primary_form)
+        db.session.expire_all()
+        self.assertEqual(second.mode, 'OFF')
 
     def test_addressed_deposit_problem_still_uses_verified_support_reply(self):
         self.setup_agent(mode='AUTO', dialogue_enabled=True, dialogue_persona='Болтливый робот')
@@ -882,10 +913,14 @@ class AssistantTests(unittest.TestCase):
         self.assertFalse(self.telegram.deleted)
 
     def test_sensitive_image_deletes_only_with_threshold_permission_and_warning(self):
-        self.setup_agent(mode='AUTO', vision=True, allow_delete=True)
-        with patch('ai_assistant.image_content', new=AsyncMock(return_value={'type': 'input_image'})):
-            self.handle(self.event(message(text='', photo=SimpleNamespace(id=1))),
-                        decision_result(intent='PAYMENT_DATA', action='DELETE', classification='PAYMENT_DATA', confidence=0.98))
+        self.setup_agent(mode='AUTO', vision=True, allow_delete=True,
+                         moderation_confidence=0.97, vision_confidence=0.93)
+        result = decision_result(intent='PAYMENT_DATA', action='DELETE', classification='PAYMENT_DATA',
+                                 confidence=0.95, payment_evidence='PAYMENT_RECORD')
+        with patch('ai_assistant.image_content', new=AsyncMock(return_value={'type': 'input_image'})), \
+                patch('ai_engine.ask', new=AsyncMock(return_value=result)):
+            event = self.event(message(text='', photo=SimpleNamespace(id=1)))
+            asyncio.run(self.assistant.handle_message(self.account_id, self.telegram, event))
         self.assertEqual(self.telegram.deleted, [1])
         self.assertEqual(self.latest().state, 'DELETED')
         self.assertEqual(AIMessage.query.filter_by(message_id=1).one().text, '[PRIVATE MESSAGE]')
@@ -926,14 +961,39 @@ class AssistantTests(unittest.TestCase):
         self.assertNotIn('support@', self.telegram.sent[0][1])
         self.assertIn('Do not publish', self.telegram.sent[0][1])
 
-    def test_plain_receipt_without_private_data_is_not_deleted(self):
+    def test_receipt_without_caption_gets_one_support_reply_even_during_cooldown(self):
         self.setup_agent(mode='AUTO', vision=True, allow_delete=True)
-        with patch('ai_assistant.image_content', new=AsyncMock(return_value={'type': 'input_image'})):
-            self.handle(self.event(message(text='', photo=SimpleNamespace(id=1))), decision_result(
-                intent='SIMPLE_REACTION', action='IGNORE', classification='PAYMENT_SCREENSHOT'))
-        self.assertEqual(self.latest().state, 'IGNORED')
+        self.agent.last_reply_at = datetime.utcnow()
+        db.session.commit()
+        event = self.event(message(text='', photo=SimpleNamespace(id=1)))
+        result = decision_result(payment_evidence='PAYMENT_RECORD', intent='SIMPLE_REACTION',
+                                 action='IGNORE', classification='PAYMENT_SCREENSHOT')
+        with patch('ai_assistant.image_content', new=AsyncMock(return_value={'type': 'input_image'})), \
+                patch('ai_engine.ask', new=AsyncMock(return_value=result)) as analyze:
+            for _ in range(2):
+                asyncio.run(self.assistant.handle_message(self.account_id, self.telegram, event))
+        analyze.assert_awaited_once()
+        self.assertEqual(self.latest().state, 'SENT')
+        self.assertTrue(self.latest().payment_record)
         self.assertFalse(self.telegram.deleted)
-        self.assertFalse(self.telegram.sent)
+        self.assertEqual(len(self.telegram.sent), 1)
+        self.assertIn('support@betjam.com', self.telegram.sent[0][1])
+        self.assertEqual(self.telegram.sent[0][2]['reply_to'], 1)
+
+    def test_bank_notification_with_private_data_still_routes_to_support_without_telegram_delete_rights(self):
+        self.setup_agent(mode='AUTO', vision=True, allow_delete=True, fallback_language='RUSSIAN')
+        self.telegram.can_delete = False
+        event = self.event(message(text='', photo=SimpleNamespace(id=1)))
+        result = decision_result(payment_evidence='PAYMENT_RECORD', intent='DEPOSIT_PROBLEM',
+                                 action='DELETE', classification='PAYMENT_DATA')
+        with patch('ai_assistant.image_content', new=AsyncMock(return_value={'type': 'input_image'})), \
+                patch('ai_engine.ask', new=AsyncMock(return_value=result)):
+            asyncio.run(self.assistant.handle_message(self.account_id, self.telegram, event))
+        self.assertEqual((self.latest().state, self.latest().action), ('SENT', 'WARN'))
+        self.assertFalse(self.telegram.deleted)
+        self.assertEqual(len(self.telegram.sent), 1)
+        self.assertIn('Не публикуйте персональные или платёжные данные', self.telegram.sent[0][1])
+        self.assertIn('support@betjam.com', self.telegram.sent[0][1])
 
     def test_image_payment_evidence_prevents_support_replies_to_game_results(self):
         self.setup_agent(mode='AUTO', vision=True, allow_delete=True)

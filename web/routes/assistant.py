@@ -28,13 +28,20 @@ SHARED_AGENT_FIELDS = (
     'image_generation_enabled', 'project_name', 'project_aliases', 'project_moderation_action',
     'block_external_links', 'allowed_links', 'training_admin_username', 'support_contact', 'subscription_promo_code',
 )
+SUPPORT_FIELDS = ('support_contact', 'support_text', 'privacy_text', 'manager_verification_text', 'bonus_help_text')
+PROJECT_SETTINGS_FIELDS = tuple(dict.fromkeys((
+    *SHARED_AGENT_FIELDS, *FLAGS, *DELETE_FLAGS, *SUPPORT_FIELDS, 'channel_id', 'allowed_sender_usernames',
+    'reply_confidence', 'moderation_confidence', 'vision_confidence', 'ban_confidence',
+    'chat_cooldown', 'user_cooldown', 'intent_cooldown', 'fact_max_age_hours',
+)))
+LANGUAGE_FIELDS = ('fallback_language', 'language_profile', 'custom_language', 'language_instructions', 'glossary')
 SETTING_FIELDS = {
     'settings': ('name', 'mode', 'account_id', 'chat_id', 'channel_id', 'consent', 'vision'),
     'dialogue': (*CHAT_DIALOGUE_FLAGS, 'dialogue_alias', 'dialogue_persona', 'image_generation_enabled'),
     'moderation': ('allow_delete', 'allow_ban', 'scam_detection', *DELETE_FLAGS, 'block_external_links', 'allowed_links',
                    'training_admin_username', 'project_name', 'project_aliases', 'project_moderation_action',
                    'allowed_sender_usernames', 'subscription_promo_code'),
-    'advanced': ('fallback_language', 'language_profile', 'custom_language', 'language_instructions', 'glossary',
+    'advanced': (*LANGUAGE_FIELDS,
                  'information', 'semantic_memory', 'reply_confidence', 'moderation_confidence',
                  'vision_confidence', 'ban_confidence', 'chat_cooldown', 'user_cooldown', 'intent_cooldown', 'fact_max_age_hours'),
 }
@@ -98,7 +105,7 @@ def locale_fields(agent, data, language, mode, support_router):
         locale['support_contact'] = ''
     if len((locale['privacy_text'] + locale['support_text'] + locale['support_contact']).encode('utf-16-le')) // 2 > 750:
         raise ValueError('Предупреждение, ответ поддержки и контакт: не больше 750 символов вместе')
-    if mode != 'OFF' and language not in NOTICE_LANGUAGES and (
+    if mode != 'OFF' and not agent.inherit_project_settings and language not in NOTICE_LANGUAGES and (
             not locale['privacy_text'] or (support_router and not locale['support_text'])):
         raise ValueError('Для этого языка задайте проверенные тексты предупреждения и поддержки')
     return locale
@@ -111,12 +118,15 @@ def settings(agent, data, *, section=None):
         dialogue_override = (data.get('dialogue_override') == 'on' if section == 'dialogue'
                              else agent.dialogue_override)
         data = dict(data)
-        for key in SHARED_AGENT_FIELDS:
+        fields = PROJECT_SETTINGS_FIELDS if agent.inherit_project_settings else SHARED_AGENT_FIELDS
+        for key in fields:
             if dialogue_override and key in CHAT_DIALOGUE_FLAGS and section == 'dialogue':
                 continue
             source = agent if dialogue_override and key in CHAT_DIALOGUE_FLAGS else shared
             value = getattr(source, key)
             data[key] = ('on' if value else '') if isinstance(value, bool) else str(value or '')
+        if agent.inherit_project_settings:
+            data['mode'] = 'OFF' if agent.project_chat_paused else shared.mode
     name, mode = data.get('name', '').strip(), data.get('mode', '')
     if not name or len(name) > 100 or mode not in MODES:
         raise ValueError('Укажите название и режим работы')
@@ -131,7 +141,8 @@ def settings(agent, data, *, section=None):
         raise ValueError('Для другого чата создайте отдельного ассистента')
     if channel_id:
         channel_id = str(int(channel_id))
-        if not channel_id.startswith('-100') or len(channel_id) > 20 or channel_id == chat_id:
+        if (not channel_id.startswith('-100') or len(channel_id) > 20 or channel_id == chat_id
+                or (agent.id and AIAgent.query.filter_by(shared_agent_id=agent.id, chat_id=channel_id).first())):
             raise ValueError('Укажите отдельный официальный канал с ID -100…')
     flags = {flag: data.get(flag) == 'on' for flag in FLAGS}
     flags.update({flag: data.get(flag) == 'on' for flag in DELETE_FLAGS})
@@ -225,7 +236,7 @@ def section_settings(agent, section):
     if (form.get('agent_created_at') != agent.created_at.isoformat()
             or form.get('agent_revision') != str(agent.revision)):
         raise ValueError('Настройки изменились. Обновите страницу')
-    section_fields = SETTING_FIELDS[section]
+    section_fields = LANGUAGE_FIELDS if agent.inherit_project_settings else SETTING_FIELDS[section]
     data = {}
     for fields in SETTING_FIELDS.values():
         for key in fields:
@@ -244,26 +255,41 @@ def section_settings(agent, section):
     return data
 
 
-def sync_linked_chats(agent):
+def inherited_settings(primary, paused=False):
+    return {key: getattr(primary, key) for key in PROJECT_SETTINGS_FIELDS} | {'mode': 'OFF' if paused else primary.mode}
+
+
+def apply_linked_settings(primary, chat, *, stopping=False, refresh=False):
+    if chat.inherit_project_settings:
+        shared = inherited_settings(primary, chat.project_chat_paused)
+    else:
+        shared = {key: getattr(primary, key) for key in SHARED_AGENT_FIELDS
+                  if not chat.dialogue_override or key not in CHAT_DIALOGUE_FLAGS}
+    updates = {key: value for key, value in shared.items() if getattr(chat, key) != value}
+    if not updates and not refresh:
+        return
+    if not stopping and AIDecision.query.filter_by(agent_id=chat.id, state='RUNNING').first():
+        raise ValueError('Дождитесь завершения действия в подключённом чате')
+    if 'account_id' in updates and not chat.inherit_project_settings:
+        chat.mode = 'OFF'
+    if 'training_admin_username' in updates or 'account_id' in updates:
+        chat.training_admin_id = primary.training_admin_id
+    if not chat.inherit_project_settings and 'support_contact' in updates:
+        notices = chat.privacy_text + chat.support_text + shared['support_contact']
+        if len(notices.encode('utf-16-le')) // 2 > 750:
+            raise ValueError(f'Сократите шаблоны поддержки в чате {chat.chat_id}: вместе с контактом разрешено до 750 символов')
+    for key, value in updates.items():
+        setattr(chat, key, value)
+    invalidate_decisions(chat)
+
+
+def sync_linked_chats(agent, *, stopping=False, source_language_changed=False):
     if agent.shared_agent_id:
         return
-    shared = {key: getattr(agent, key) for key in SHARED_AGENT_FIELDS}
     for chat in AIAgent.query.filter_by(shared_agent_id=agent.id).all():
-        updates = {key: value for key, value in shared.items() if getattr(chat, key) != value
-                   and (not chat.dialogue_override or key not in CHAT_DIALOGUE_FLAGS)}
-        if not updates:
-            continue
-        if AIDecision.query.filter_by(agent_id=chat.id, state='RUNNING').first():
-            raise ValueError('Дождитесь завершения действия в подключённом чате')
-        if 'account_id' in updates:
-            chat.mode = 'OFF'
-        if 'training_admin_username' in updates:
-            chat.training_admin_id = agent.training_admin_id
-        if 'support_contact' in updates and len((chat.privacy_text + chat.support_text + shared['support_contact']).encode('utf-16-le')) // 2 > 750:
-            raise ValueError(f'Сократите шаблоны поддержки в чате {chat.chat_id}: вместе с контактом разрешено до 750 символов')
-        for key, value in updates.items():
-            setattr(chat, key, value)
-        invalidate_decisions(chat)
+        if not stopping or chat.inherit_project_settings:
+            apply_linked_settings(agent, chat, stopping=stopping,
+                                  refresh=source_language_changed and chat.inherit_project_settings)
 
 
 def review_context(agent_id, query):
@@ -311,10 +337,13 @@ def edit(agent_id):
             abort(400)
         tab = section or 'settings'
         try:
+            if agent.inherit_project_settings and section != 'advanced':
+                raise ValueError('Рабочие настройки меняются у основного агента')
             if AIDecision.query.filter_by(agent_id=agent.id, state='RUNNING').first():
                 raise ValueError('Дождитесь завершения текущего действия')
+            source_language = (agent.fallback_language, agent.custom_language)
             settings(agent, section_settings(agent, section) if section else request.form, section=section or None)
-            sync_linked_chats(agent)
+            sync_linked_chats(agent, source_language_changed=source_language != (agent.fallback_language, agent.custom_language))
             AIDecision.query.filter_by(agent_id=agent.id).filter(AIDecision.state.in_(('READY', 'REVIEW'))).update({'state': 'STALE'}, synchronize_session='fetch')
             db.session.commit()
             flash('Настройки сохранены', 'success')
@@ -375,30 +404,26 @@ def attach_chat(agent_id):
             chat_id = str(int(request.form.get('chat_id', '0')))
         except ValueError:
             raise ValueError('Укажите отрицательный числовой ID чата') from None
-        if int(chat_id) >= 0 or len(chat_id) > 20:
+        if int(chat_id) >= 0 or len(chat_id) > 20 or chat_id == primary.channel_id:
             raise ValueError('Укажите отрицательный числовой ID чата')
-        language = request.form.get('fallback_language', '')
-        custom_language = request.form.get('custom_language', '').strip() if language == 'CUSTOM' else ''
+        language = request.form.get('fallback_language', primary.fallback_language)
+        custom_language = request.form.get('custom_language', primary.custom_language).strip() if language == 'CUSTOM' else ''
         if language not in LANGUAGE_LABELS or (language == 'CUSTOM' and not 0 < len(custom_language) <= 80):
             raise ValueError('Выберите язык чата. Для другого языка укажите его название')
         if not AIAgent.query.filter_by(id=primary.id, revision=primary.revision, created_at=primary.created_at).update(
                 {'revision': primary.revision}, synchronize_session=False):
             raise ValueError('Настройки основного агента изменились. Обновите страницу')
-        defaults = {key: getattr(primary, key) for key in ('vision', 'scam_detection', 'support_router', 'information',
-                    *DELETE_FLAGS, 'ban_confidence', 'reply_confidence', 'moderation_confidence', 'vision_confidence',
-                    'chat_cooldown', 'user_cooldown', 'intent_cooldown', 'fact_max_age_hours')}
+        locale = {}
         profile = 'ethiopia' if language in ('AMHARIC', 'AMHARIC_LATIN', 'OROMO') else 'general'
         if language == primary.fallback_language and (language != 'CUSTOM' or custom_language == primary.custom_language):
             profile = primary.language_profile
-            defaults.update({key: getattr(primary, key) for key in ('language_instructions', 'glossary', 'privacy_text',
-                             'support_text', 'manager_verification_text', 'bonus_help_text')})
-        chat = AIAgent(shared_agent_id=primary.id, chat_id=chat_id, fallback_language=language,
+            locale = {key: getattr(primary, key) for key in ('language_instructions', 'glossary')}
+        chat = AIAgent(shared_agent_id=primary.id, inherit_project_settings=True, chat_id=chat_id, fallback_language=language,
                        custom_language=custom_language, language_profile=profile,
-                       training_admin_id=primary.training_admin_id, **defaults,
-                       **{key: getattr(primary, key) for key in SHARED_AGENT_FIELDS})
+                       training_admin_id=primary.training_admin_id, **locale, **inherited_settings(primary))
         db.session.add(chat)
         db.session.commit()
-        flash('Чат добавлен. Выберите режим и подтвердите обработку сообщений в его настройках.', 'success')
+        flash('Чат подключён с настройками основного агента. Язык можно изменить в дополнительных настройках.', 'success')
         return redirect(url_for('assistant.edit', agent_id=chat.id, tab='settings'))
     except IntegrityError:
         fail(ValueError('Для этого чата ассистент уже назначен'))
@@ -411,13 +436,15 @@ def attach_chat(agent_id):
 def save_support(agent_id):
     agent = AIAgent.query.get_or_404(agent_id)
     try:
+        if agent.inherit_project_settings:
+            raise ValueError('Шаблоны поддержки меняются у основного агента')
         if (request.form.get('agent_created_at') != agent.created_at.isoformat()
                 or request.form.get('agent_revision') != str(agent.revision)):
             raise ValueError('Настройки изменились. Обновите страницу')
         if AIDecision.query.filter_by(agent_id=agent.id, state='RUNNING').first():
             raise ValueError('Дождитесь завершения текущего действия')
         enabled = request.form.get('support_router') == 'on'
-        fields = ('support_contact', 'support_text', 'privacy_text', 'manager_verification_text', 'bonus_help_text')
+        fields = SUPPORT_FIELDS
         form = {key: request.form[key] for key in fields if key in request.form}
         if agent.shared_agent_id:
             form['support_contact'] = db.session.get(AIAgent, agent.shared_agent_id).support_contact
@@ -441,9 +468,33 @@ def save_support(agent_id):
 def stop(agent_id):
     agent = AIAgent.query.get_or_404(agent_id)
     agent.mode, agent.revision = 'OFF', agent.revision + 1
+    if agent.inherit_project_settings:
+        agent.project_chat_paused = True
+    sync_linked_chats(agent, stopping=True)
     db.session.commit()
     flash('Ассистент выключен. Уже отправленный запрос Telegram нельзя отменить.', 'warning')
     return redirect(url_for('assistant.edit', agent_id=agent.id))
+
+
+@assistant_bp.post('/<int:agent_id>/inherit')
+def inherit(agent_id):
+    agent = AIAgent.query.get_or_404(agent_id)
+    primary = db.session.get(AIAgent, agent.shared_agent_id) if agent.shared_agent_id else None
+    try:
+        if primary is None or request.form.get('agent_revision') != str(agent.revision) or (
+                request.form.get('agent_created_at') != agent.created_at.isoformat()):
+            raise ValueError('Настройки изменились. Обновите страницу')
+        if primary.channel_id and primary.channel_id == agent.chat_id:
+            raise ValueError('Укажите у основного агента отдельный официальный канал')
+        if AIDecision.query.filter_by(agent_id=agent.id, state='RUNNING').first():
+            raise ValueError('Дождитесь завершения текущего действия')
+        agent.inherit_project_settings, agent.project_chat_paused, agent.dialogue_override = True, False, False
+        apply_linked_settings(primary, agent, refresh=True)
+        db.session.commit()
+        flash('Чат использует настройки основного агента', 'success')
+    except Exception as exc:
+        fail(exc)
+    return redirect(url_for('assistant.edit', agent_id=agent_id, tab='settings'))
 
 
 @assistant_bp.post('/<int:agent_id>/check')
@@ -571,6 +622,8 @@ def review(decision_id):
 @assistant_bp.post('/<int:agent_id>/site')
 def site(agent_id):
     agent = AIAgent.query.get_or_404(agent_id)
+    if agent.inherit_project_settings:
+        return redirect(url_for('assistant.edit', agent_id=agent.shared_agent_id, tab='knowledge'))
     try:
         if not agent.consent:
             raise ValueError('Разрешите передачу данных в OpenAI')
@@ -595,6 +648,8 @@ def site(agent_id):
 @assistant_bp.post('/<int:agent_id>/channel')
 def channel(agent_id):
     agent = AIAgent.query.get_or_404(agent_id)
+    if agent.inherit_project_settings:
+        return redirect(url_for('assistant.edit', agent_id=agent.shared_agent_id, tab='knowledge'))
     app, manager = current_app._get_current_object(), current_app.telegram_manager
     try:
         if not manager or not agent.channel_id or not agent.consent:
@@ -631,6 +686,8 @@ def channel(agent_id):
 @assistant_bp.post('/<int:agent_id>/facts')
 def manual_fact(agent_id):
     agent = AIAgent.query.get_or_404(agent_id)
+    if agent.inherit_project_settings:
+        return redirect(url_for('assistant.edit', agent_id=agent.shared_agent_id, tab='knowledge'))
     try:
         title, summary = request.form.get('title', '').strip(), request.form.get('summary', '').strip()
         url, status = request.form.get('source_url', '').strip(), request.form.get('status', '')

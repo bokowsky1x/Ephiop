@@ -20,7 +20,7 @@ from ai_locales import LANGUAGE_LABELS, NOTICE_LANGUAGES, custom_notice, has_lan
 from ai_moderation import matched_rules, moderation_rules, project_payload, remember_chat_spam, spam_learning_sample
 from ai_queue import (MAX_AGE, MAX_ATTEMPTS, MAX_IMAGES, collect_message, intake_images, intake_members,
                       intake_reply_claimed, read_intake_members, retry_delay, split_intake)
-from models import Account, AIAgent, AIDecision, AIFact, AIMessage, AIUserContext, db
+from models import Account, AIAgent, AIDecision, AIFact, AIMessage, AIUserContext, db, project_settings_owner
 
 INFO_INTENTS = {'INFORMATION', 'POST_DISCUSSION', 'PROMO_INFO_REQUEST', 'BONUS_INFO_REQUEST',
                 'FREE_SPIN_INFO_REQUEST', 'WAGERING_INFO_REQUEST', 'PROMO_CODE_INFO', 'CONTEST_INFO_REQUEST', 'RESULT_INFO_REQUEST'}
@@ -114,8 +114,19 @@ def privacy_warning(language, payment=False, support=True, agent=None):
     return warning
 
 
-def notice_source_language(agent, language):
+def notice_source_language(agent, language, *template_fields):
+    owner = project_settings_owner(agent)
+    if owner is not agent:
+        if any(getattr(owner, field) for field in template_fields):
+            return owner.fallback_language
+        if language not in NOTICE_LANGUAGES:
+            return owner.fallback_language if owner.fallback_language in NOTICE_LANGUAGES else 'ENGLISH'
     return language if language in NOTICE_LANGUAGES else agent.fallback_language
+
+
+def warning_language(agent, language, classification):
+    fields = ('privacy_text', 'support_text') if classification == 'PAYMENT_DATA' and agent.support_router else ('privacy_text',)
+    return notice_source_language(agent, language, *fields)
 
 
 def reply_source_language(agent, decision):
@@ -124,9 +135,11 @@ def reply_source_language(agent, decision):
     if decision.model == 'Прямое обращение' and decision.language not in NOTICE_LANGUAGES:
         return 'ENGLISH'
     if decision.intent in SUPPORT_TEMPLATES:
-        return agent.fallback_language
-    if decision.intent in SUPPORT_INTENTS or decision.classification in SENSITIVE:
-        return notice_source_language(agent, decision.language)
+        return project_settings_owner(agent).fallback_language
+    if decision.classification in SENSITIVE:
+        return warning_language(agent, decision.language, decision.classification)
+    if decision.intent in SUPPORT_INTENTS:
+        return notice_source_language(agent, decision.language, 'support_text')
     return decision.language
 
 
@@ -136,11 +149,13 @@ def policy(agent, decision, facts, rules=None):
     sensitive = decision.classification in SENSITIVE
     if sensitive:
         decision.intent = decision.classification
-        decision.reply = privacy_warning(notice_source_language(agent, decision.language),
+        decision.reply = privacy_warning(warning_language(agent, decision.language, decision.classification),
                                          payment=decision.classification == 'PAYMENT_DATA', support=agent.support_router, agent=agent)
         if decision.has_image and not agent.vision:
             return 'REVIEW', 'Изображение требует проверки: Vision отключён'
-        if decision.action == 'DELETE' and (not agent.allow_delete or not getattr(agent, DELETE_FLAGS[decision.classification])):
+        if decision.action == 'DELETE' and (
+                not agent.allow_delete or not getattr(agent, DELETE_FLAGS[decision.classification])
+                or (getattr(decision, 'payment_record', False) and decision.confidence < agent.vision_confidence)):
             decision.action = 'WARN'
     template_field = SUPPORT_TEMPLATES.get(decision.intent)
     if template_field or decision.intent == 'PROMO_SPINS_WAGERING':
@@ -196,7 +211,7 @@ def policy(agent, decision, facts, rules=None):
     if decision.intent in SUPPORT_INTENTS:
         if not agent.support_router or decision.confidence < 0.75:
             return 'REVIEW', 'Проверка обращения в поддержку'
-        decision.reply = support_reply(notice_source_language(agent, decision.language), agent)
+        decision.reply = support_reply(notice_source_language(agent, decision.language, 'support_text'), agent)
         if not decision.reply:
             return 'REVIEW', 'Нет проверенного ответа поддержки на этом языке'
     else:
@@ -237,8 +252,9 @@ class AIAssistant:
         self.analysis_times = defaultdict(deque)
         self.reply_translations = {}
 
-    async def localize_reply(self, agent, source, source_language, target_language):
-        if source_language == target_language:
+    async def localize_reply(self, agent, source, source_language, target_language, *, shared_template=False):
+        if source_language == target_language and (target_language != 'CUSTOM' or not shared_template or
+                project_settings_owner(agent).custom_language == agent.custom_language):
             return source
         target = agent.custom_language if target_language == 'CUSTOM' else LANGUAGE_LABELS.get(target_language)
         if not target:
@@ -392,7 +408,7 @@ class AIAssistant:
         decision.model, decision.reason = 'Команда из Telegram', f'Спам по команде @{username}'
         decision.confidence, decision.completed_at = 1.0, None
         decision.reply, decision.fact_ids, decision.rule_ids = '', [], []
-        decision.blocked_link = decision.training_needed = False
+        decision.blocked_link = decision.training_needed = decision.payment_record = False
         decision.result = 'Проверяются права и актуальность сообщения'
         decision_id = decision.id
         db.session.commit()
@@ -430,7 +446,7 @@ class AIAssistant:
             db.session.add(record)
         record.text, record.fingerprint, record.user_id = text, digest, user_id
         decision = AIDecision(agent_id=agent.id, message_id=message.id, user_id=user_id, fingerprint=digest,
-                              agent_revision=agent.revision, knowledge_revision=agent.knowledge_revision,
+                              agent_revision=agent.revision, knowledge_revision=project_settings_owner(agent).knowledge_revision,
                               has_image=has_image, has_reply=bool(getattr(message, 'reply_to_msg_id', None)),
                               telegram_edit_at=edited_at, intake_id=prior.intake_id if prior else None,
                               model=self.manager.app.config.get('OPENAI_MODEL', ''),
@@ -521,7 +537,7 @@ class AIAssistant:
         claimed = AIDecision.query.filter_by(id=decision.id, state='QUEUED', agent_revision=agent.revision).filter(
             AIDecision.agent.has(db.and_(AIAgent.revision == decision.agent_revision, AIAgent.consent == True, AIAgent.mode != 'OFF'))).update(
                 {'state': 'ANALYZING', 'analysis_attempts': AIDecision.analysis_attempts + 1,
-                 'knowledge_revision': agent.knowledge_revision,
+                 'knowledge_revision': project_settings_owner(agent).knowledge_revision,
                  'analysis_started_at': started, 'next_analysis_at': None, 'result': 'Анализируется'}, synchronize_session='fetch')
         if not claimed:
             db.session.rollback()
@@ -786,6 +802,7 @@ class AIAssistant:
     @staticmethod
     def _record_blocked_link(agent, decision, record, result):
         decision.blocked_link = True
+        decision.payment_record = False
         decision.intent, decision.classification = 'COMMUNITY_RULE_VIOLATION', 'RULE_VIOLATION'
         decision.action, decision.confidence = 'DELETE', 1.0
         decision.model, decision.reason = 'Фильтр ссылок', 'Адрес вне белого списка'
@@ -799,6 +816,8 @@ class AIAssistant:
         record.text = '[Сообщение со сторонней ссылкой]'
 
     def cooldown(self, agent, decision, memory):
+        if decision.payment_record:
+            return None
         now = datetime.utcnow()
         if decision.intent == 'GREETING' and memory.greeted:
             return 'Приветствие уже отправлено'
@@ -844,6 +863,12 @@ class AIAssistant:
         candidate = action if manual else decision.action
         if candidate not in ('REPLY', 'DELETE', 'BAN', 'DELETE_BAN', 'WARN'):
             raise AnalysisError('Выберите ответ, удаление или бан')
+        client = self.manager.clients[agent.account_id]
+        delete_rights = None
+        if candidate == 'DELETE' and decision.payment_record and not manual:
+            delete_rights = await asyncio.wait_for(client.get_permissions(int(agent.chat_id), 'me'), 10)
+            if not getattr(delete_rights, 'delete_messages', False):
+                candidate = decision.action = 'WARN'
         if candidate in ('REPLY', 'WARN') and intake_reply_claimed(decision):
             decision.state, decision.result = 'IGNORED', 'Ответ на это обращение уже обработан'
             db.session.commit()
@@ -852,7 +877,7 @@ class AIAssistant:
         if candidate in ('REPLY', 'WARN'):
             if decision.action not in ('REPLY', 'WARN'):
                 raise AnalysisError('Нет подготовленного безопасного ответа')
-            if decision.intent in INFO_INTENTS and decision.knowledge_revision != agent.knowledge_revision:
+            if decision.intent in INFO_INTENTS and decision.knowledge_revision != project_settings_owner(agent).knowledge_revision:
                 raise AnalysisError('Официальные источники изменились. Нужен новый анализ')
             state, reason = policy(agent, decision, facts)
             if state != 'READY':
@@ -883,8 +908,10 @@ class AIAssistant:
             source = decision.reply
             if decision.intent == 'SUBSCRIPTION_PROMO_CODE':
                 source = subscription_promo_reply('{PROMO_CODE}', source_language)
-            localized_reply = await self.localize_reply(agent, source, source_language, decision.language)
-        client = self.manager.clients[agent.account_id]
+            shared_template = (decision.intent in SUPPORT_TEMPLATES or decision.intent in SUPPORT_INTENTS
+                               or decision.classification in SENSITIVE)
+            localized_reply = await self.localize_reply(agent, source, source_language, decision.language,
+                                                        shared_template=shared_template)
         current = await asyncio.wait_for(client.get_messages(int(agent.chat_id), ids=decision.message_id), 10)
         if not current or fingerprint(current) != decision.fingerprint or getattr(current, 'out', False):
             decision.state, decision.result = 'STALE', 'Сообщение изменено или удалено'
@@ -902,7 +929,7 @@ class AIAssistant:
             text = getattr(current, 'raw_text', None) or getattr(current, 'text', '')
             prompt = image_prompt(text, agent.dialogue_alias, await current_username(client, text))
         if candidate in ('DELETE', 'DELETE_BAN'):
-            permissions = await asyncio.wait_for(client.get_permissions(int(agent.chat_id), 'me'), 10)
+            permissions = delete_rights or await asyncio.wait_for(client.get_permissions(int(agent.chat_id), 'me'), 10)
             if not permissions or not permissions.delete_messages:
                 raise AnalysisError('У аккаунта нет права удалять сообщения в этом чате')
         if decision.blocked_link:
@@ -964,7 +991,7 @@ class AIAssistant:
                 return decision.state
         if candidate not in ('DELETE', 'BAN', 'DELETE_BAN') and decision.intent in INFO_INTENTS:
             fresh_ids = {fact['id'] for fact in verified_facts(agent)}
-            if decision.knowledge_revision != agent.knowledge_revision or any(value not in fresh_ids for value in decision.fact_ids):
+            if decision.knowledge_revision != project_settings_owner(agent).knowledge_revision or any(value not in fresh_ids for value in decision.fact_ids):
                 raise AnalysisError('Официальные источники устарели или изменились')
         gate = [AIAgent.revision == decision.agent_revision, AIAgent.consent == True,
                 AIAgent.mode.in_(('ASSIST', 'AUTO'))]
@@ -974,11 +1001,14 @@ class AIAssistant:
             gate.append(AIAgent.allow_delete == True)
         if decision.blocked_link:
             gate.append(AIAgent.block_external_links == True)
-        if candidate not in ('DELETE', 'BAN', 'DELETE_BAN') and decision.intent in INFO_INTENTS:
-            gate.append(AIAgent.knowledge_revision == decision.knowledge_revision)
-        claimed = AIDecision.query.filter_by(id=decision.id).filter(
+        query = AIDecision.query.filter_by(id=decision.id).filter(
             AIDecision.state.in_(('READY', 'REVIEW')), AIDecision.agent.has(db.and_(*gate))
-        ).update({'action': candidate, 'state': 'RUNNING', 'result': 'Выполнение'}, synchronize_session='fetch')
+        )
+        if candidate not in ('DELETE', 'BAN', 'DELETE_BAN') and decision.intent in INFO_INTENTS:
+            owner_id = project_settings_owner(agent).id
+            query = query.filter(db.exists().where(AIAgent.id == owner_id,
+                                                   AIAgent.knowledge_revision == decision.knowledge_revision))
+        claimed = query.update({'action': candidate, 'state': 'RUNNING', 'result': 'Выполнение'}, synchronize_session='fetch')
         if not claimed:
             db.session.rollback()
             raise AnalysisError('Решение отменено или настройки изменились')
@@ -1011,16 +1041,17 @@ class AIAssistant:
                 decision.state, decision.result = 'BANNED', 'Участник заблокирован по правилу сообщества. Сообщение отдельно не удалялось'
             elif candidate == 'DELETE':
                 warning_result = ''
+                warning_threshold = agent.vision_confidence if decision.payment_record else agent.moderation_confidence
                 if ((decision.classification in SENSITIVE or decision.intent in SCAM_INTENTS)
-                        and decision.confidence >= agent.moderation_confidence
+                        and decision.confidence >= warning_threshold
                         and not self.cooldown(agent, decision, memory) and not intake_reply_claimed(decision)):
                     try:
-                        warning_language = notice_source_language(agent, decision.language)
-                        warning = privacy_warning(warning_language, payment=decision.classification == 'PAYMENT_DATA',
+                        source_language = warning_language(agent, decision.language, decision.classification)
+                        warning = privacy_warning(source_language, payment=decision.classification == 'PAYMENT_DATA',
                                                   support=agent.support_router, agent=agent)
                         if not warning:
                             raise AnalysisError('Нет проверенного предупреждения на этом языке')
-                        warning = await self.localize_reply(agent, warning, warning_language, decision.language)
+                        warning = await self.localize_reply(agent, warning, source_language, decision.language, shared_template=True)
                         if decision.intake_id is not None:
                             decision.intake_reply_claimed = True
                             db.session.commit()
@@ -1213,7 +1244,8 @@ class AIAssistant:
         if self.manager.clients.get(account_id) is not client:
             return False
         with self.manager.app.app_context():
-            agents = AIAgent.query.filter_by(account_id=account_id, channel_id=str(event.chat_id), consent=True).filter(AIAgent.mode != 'OFF').all()
+            agents = AIAgent.query.filter_by(account_id=account_id, channel_id=str(event.chat_id),
+                                            consent=True, inherit_project_settings=False).filter(AIAgent.mode != 'OFF').all()
             targets = [(agent.id, agent.created_at) for agent in agents]
             for agent_id, created_at in targets:
                 async with self.locks[agent_id]:
@@ -1246,7 +1278,7 @@ class AIAssistant:
                     agent = db.session.get(AIAgent, agent_id)
                     if not agent or agent.created_at != created_at or agent.account_id != account_id:
                         continue
-                    if str(event.chat_id) == agent.channel_id:
+                    if not agent.inherit_project_settings and str(event.chat_id) == agent.channel_id:
                         for fact in AIFact.query.filter_by(agent_id=agent.id).filter(AIFact.source_message_id.in_(event.deleted_ids)).all():
                             archive(fact)
                             fact.deleted, fact.approved = True, False

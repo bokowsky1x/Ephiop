@@ -5,7 +5,7 @@ from ai_engine import redact
 from ai_examples import EXPECTED_VALUES, invalidate_decisions, validate_approval
 from ai_training import FINISHED, question_groups
 from ai_moderation import CHAT_SPAM_PRESET, MODERATION_PRESETS, RULE_LIMIT, normal_rules
-from models import AIAgent, AIDecision, AIExample, AIMessage, AIModerationRule, db
+from models import AIAgent, AIDecision, AIExample, AIMessage, AIModerationRule, db, project_settings_owner
 from web.routes.assistant import assistant_bp, fail
 from web.routes.assistant_examples import ensure_agent
 
@@ -97,9 +97,10 @@ def teach(agent_id, decision_id):
                     raise ValueError('Для правила удаления/бана выберите нарушение правила сообщества и ситуацию «Спам» или «Нарушение правила сообщества»')
                 if request.form.get('confirm_rule') != 'on':
                     raise ValueError('Подтвердите сохранение этого примера как правила модерации')
-                if normal_rules(agent.id).count() >= RULE_LIMIT:
+                owner = project_settings_owner(agent)
+                if normal_rules(owner.id).count() >= RULE_LIMIT:
                     raise ValueError(f'Не больше {RULE_LIMIT} правил на чат')
-                artifact = AIModerationRule(agent_id=agent.id, title=f'Нарушение из сообщения #{decision.message_id}',
+                artifact = AIModerationRule(agent_id=owner.id, title=f'Нарушение из сообщения #{decision.message_id}',
                     example=field('text', 800), guidance=field('guidance', 600), action=expected['action'],
                     enabled=request.form.get('rule_enabled') == 'on')
             else:
@@ -118,7 +119,7 @@ def teach(agent_id, decision_id):
             if not claimed:
                 raise ValueError('Этот вопрос уже обработан или заменён новым сообщением')
         if artifact:
-            invalidate_decisions(agent, include_linked_chats=is_rule)
+            invalidate_decisions(project_settings_owner(agent) if is_rule else agent, include_linked_chats=is_rule)
             db.session.add(artifact)
         db.session.commit()
         flash(('Правило сохранено в разделе «Модерация». Разрешения удаления и бана не изменялись. '
@@ -133,6 +134,8 @@ def teach(agent_id, decision_id):
 @assistant_bp.post('/<int:agent_id>/moderation/presets')
 def install_presets(agent_id):
     agent = AIAgent.query.get_or_404(agent_id)
+    if agent.inherit_project_settings:
+        return redirect(url_for('assistant.edit', agent_id=agent.shared_agent_id, tab='moderation'))
     try:
         ensure_editable(agent)
         rows = normal_rules(agent.id).all()
@@ -162,6 +165,8 @@ def install_presets(agent_id):
 @assistant_bp.post('/<int:agent_id>/moderation/<int:rule_id>')
 def save_rule(agent_id, rule_id=None):
     agent = AIAgent.query.get_or_404(agent_id)
+    if agent.inherit_project_settings:
+        return redirect(url_for('assistant.edit', agent_id=agent.shared_agent_id, tab='moderation'))
     try:
         ensure_editable(agent)
         rule = AIModerationRule.query.filter_by(id=rule_id, agent_id=agent.id).first_or_404() if rule_id else None

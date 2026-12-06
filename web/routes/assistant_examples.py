@@ -11,7 +11,7 @@ from ai_examples import (EXPECTED_VALUES, check_replay_limit, evaluate_replay, i
                          replay_snapshot, validate_approval)
 from ai_locales import LANGUAGE_LABELS
 from ai_moderation import rule_payload, test_rule_for_agent
-from models import AIAgent, AIDecision, AIExample, AIMessage, AIReplayRun, db
+from models import AIAgent, AIDecision, AIExample, AIMessage, AIReplayRun, db, project_settings_owner
 from web.assistant_display import SCENARIO_EXAMPLES
 from web.routes.assistant import assistant_bp, fail
 
@@ -205,7 +205,7 @@ def run_example(agent_id, example_id):
         if not claimed:
             raise ValueError('Пример уже проверяется или настройки изменились')
         replay = AIReplayRun(example_id=example.id, request_token=request_token, agent_revision=agent.revision,
-                             knowledge_revision=agent.knowledge_revision, prompt_version=snapshot['version'],
+                             knowledge_revision=project_settings_owner(agent).knowledge_revision, prompt_version=snapshot['version'],
                              model=current_app.config['OPENAI_MODEL'])
         db.session.add(replay)
         db.session.flush()

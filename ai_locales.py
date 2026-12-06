@@ -50,6 +50,8 @@ def locale_payload(agent):
 
 
 def custom_notice(agent, language, field):
+    from models import project_settings_owner
+    agent = project_settings_owner(agent)
     if agent and language == agent.fallback_language:
         return getattr(agent, field, '') or ''
     return ''

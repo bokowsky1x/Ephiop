@@ -65,8 +65,8 @@ def spam_rule(agent):
 def test_rule_for_agent(agent, rule_id):
     owner = AIModerationRule.agent_id == agent.id
     if agent.shared_agent_id:
-        owner |= db.and_(AIModerationRule.agent_id == agent.shared_agent_id,
-                         AIModerationRule.preset_key == CHAT_SPAM_PRESET)
+        shared = AIModerationRule.agent_id == agent.shared_agent_id
+        owner |= shared if agent.inherit_project_settings else db.and_(shared, AIModerationRule.preset_key == CHAT_SPAM_PRESET)
     return AIModerationRule.query.filter(AIModerationRule.id == rule_id, owner).first()
 
 
@@ -120,7 +120,8 @@ def moderation_rules(agent_id, message=''):
     if agent is None:
         return []
     rules = []
-    for owner_id in (agent.id, agent.shared_agent_id):
+    owner_ids = (agent.shared_agent_id,) if agent.inherit_project_settings else (agent.id, agent.shared_agent_id)
+    for owner_id in owner_ids:
         if owner_id is not None:
             rows = normal_rules(owner_id).filter_by(enabled=True).order_by(AIModerationRule.id).limit(RULE_LIMIT).all()
             rules.extend(rule_payload(row) for row in rows)

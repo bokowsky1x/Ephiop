@@ -56,15 +56,26 @@
         </a>
       {% endfor %}
       </div>
+      <p class="small text-secondary">Новый чат получит настройки проекта и режим «{{ mode_labels[primary_agent.mode] }}». Для ответов и модерации аккаунт должен состоять в чате и иметь нужные права.</p>
       <form method="post" action="{{ url_for('assistant.attach_chat', agent_id=primary_agent.id) }}" class="row g-3" style="max-width:850px">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <input type="hidden" name="agent_created_at" value="{{ primary_agent.created_at.isoformat() }}">
         <input type="hidden" name="agent_revision" value="{{ primary_agent.revision }}">
         <div class="col-md-4"><label for="linked-chat-id" class="form-label">ID нового чата</label><input id="linked-chat-id" class="form-control" name="chat_id" required pattern="-\d+" placeholder="-100…"></div>
-        <div class="col-md-4"><label for="linked-chat-language" class="form-label">Язык чата</label><select id="linked-chat-language" name="fallback_language" class="form-select" required><option value="">Выберите язык</option>{% for key, label in language_labels.items() %}<option value="{{ key }}">{{ label }}</option>{% endfor %}</select></div>
-        <div class="col-md-4"><label for="linked-chat-custom-language" class="form-label">Название другого языка</label><input id="linked-chat-custom-language" class="form-control" name="custom_language" maxlength="80"></div>
+        <div class="col-md-4"><label for="linked-chat-language" class="form-label">Язык чата</label><select id="linked-chat-language" name="fallback_language" class="form-select" required>{% for key, label in language_labels.items() %}<option value="{{ key }}" {{ 'selected' if key == primary_agent.fallback_language else '' }}>{{ label }}</option>{% endfor %}</select></div>
+        <div class="col-md-4"><label for="linked-chat-custom-language" class="form-label">Название другого языка</label><input id="linked-chat-custom-language" class="form-control" name="custom_language" maxlength="80" value="{{ primary_agent.custom_language }}"></div>
         <div class="col-12"><button type="submit" class="btn btn-primary"><i class="bi bi-plus-circle me-1"></i>Добавить чат</button></div>
       </form>
+    {% elif agent.inherit_project_settings and tab != 'advanced' %}
+      <h2 class="fs-5 mb-3">{{ {'settings':'Подключение и режим', 'dialogue':'Диалоги', 'scenarios':'Поддержка', 'moderation':'Модерация', 'knowledge':'Источники'}[tab] }}</h2>
+      <p>Этот чат использует <a href="{{ url_for('assistant.edit', agent_id=primary_agent.id, tab=tab) }}">настройки основного агента</a>.</p>
+      {% if tab == 'settings' %}
+        <p><a href="{{ url_for('assistant.edit', agent_id=agent.id, tab='advanced') }}">Изменить язык этого чата</a></p>
+      {% elif tab == 'dialogue' %}
+        <a href="{{ url_for('assistant.edit', agent_id=agent.id, tab='examples', scenario='dialogue') }}">Тест диалога в этом чате</a>
+      {% elif tab == 'moderation' %}
+        <a href="{{ url_for('assistant.edit', agent_id=agent.id, tab='examples', scenario='spam') }}">Тест на спам в этом чате</a>
+      {% endif %}
     {% elif tab == 'scenarios' %}
       {% include '_assistant_scenarios.html' %}
     {% elif tab == 'knowledge' %}
@@ -98,7 +109,18 @@
       </div>
       {% if agent.shared_agent_id %}<p class="small">Общие правила, проект и белый список задаются в <a href="{{ url_for('assistant.edit', agent_id=primary_agent.id, tab='moderation') }}">модерации основного агента</a>.</p>{% endif %}
       {% include '_assistant_moderation.html' %}
-      {% elif tab == 'settings' %}
+      {% endif %}
+    {% endif %}
+    {% if tab == 'settings' %}
+      {% if agent.shared_agent_id and (not agent.inherit_project_settings or agent.project_chat_paused) %}
+      <form method="post" action="{{ url_for('assistant.inherit', agent_id=agent.id) }}" class="mb-4">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="agent_created_at" value="{{ agent.created_at.isoformat() }}">
+        <input type="hidden" name="agent_revision" value="{{ agent.revision }}">
+        <p class="small text-secondary mb-2">Чат будет работать в режиме «{{ mode_labels[primary_agent.mode] }}» с общими правилами. Язык чата сохранится.</p>
+        <button type="submit" class="btn btn-outline-primary">{{ 'Возобновить работу чата' if agent.project_chat_paused else 'Применить настройки основного агента' }}</button>
+      </form>
+      {% endif %}
       <details class="border-top pt-3 mt-4">
 <summary class="text-danger fw-semibold">Удалить назначение ассистента</summary>
   <form method="post" action="{{ url_for('assistant.delete', agent_id=agent.id) }}" class="mt-3">
@@ -110,7 +132,6 @@
     <button type="submit" class="btn btn-outline-danger" {{ 'disabled' if agent.mode != 'OFF' else '' }}><i class="bi bi-trash me-1"></i>Удалить назначение</button>
   </form>
 </details>
-      {% endif %}
     {% endif %}
   </div>
 </div>

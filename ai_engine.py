@@ -203,16 +203,25 @@ def check_image_evidence(result, message):
         raise AnalysisError('AI не указал, на чём основано решение по платёжному изображению')
     classification, intent = result['classification'], result['intent']
     has_caption = has_language_hint(re.sub(r'(?<!\w)#[\w-]+', '', message))
+    if evidence == 'PAYMENT_RECORD':
+        action = result['action']
+        if classification == 'PAYMENT_DATA' and action in ('IGNORE', 'REPLY', 'WARN', 'DELETE'):
+            result.update(payment_record=True, intent='PAYMENT_DATA', action='DELETE' if action == 'DELETE' else 'WARN',
+                          reply='', reason='Платёжный документ с приватными данными', fact_ids=[], rule_ids=[])
+        elif classification in ('SAFE', 'PAYMENT_SCREENSHOT') and action in ('IGNORE', 'REPLY', 'WARN') and not result['rule_ids']:
+            payment_intents = ('DEPOSIT_PROBLEM', 'WITHDRAWAL_PROBLEM')
+            result.update(payment_record=True, classification='PAYMENT_SCREENSHOT',
+                          intent=intent if intent in payment_intents else 'SUPPORT_REQUEST', action='REPLY',
+                          reply='', reason='Платёжный документ или уведомление банка', fact_ids=[], rule_ids=[])
+        return
     if (intent in ('BONUS_HELP', 'PROMO_SPINS_WAGERING') and classification == 'SAFE'
-            and evidence in ('GAME_RESULT', 'PAYMENT_RECORD') and not has_caption):
+            and evidence == 'GAME_RESULT' and not has_caption):
         result.update(intent='SIMPLE_REACTION', action='IGNORE', reply='', reason='В сообщении нет запроса о бонусе',
                       fact_ids=[], rule_ids=[])
         return
     if classification in ('PERSONAL_DATA', 'IDENTITY_DOCUMENT'):
         return
     if classification not in ('PAYMENT_DATA', 'PAYMENT_SCREENSHOT') and intent not in SUPPORT_INTENTS | {'PAYMENT_DATA'}:
-        return
-    if evidence == 'PAYMENT_RECORD':
         return
     if evidence == 'MESSAGE_TEXT' and has_caption:
         return
