@@ -29,11 +29,11 @@ class TelegramManager:
             self.ai_assistant = AIAssistant(self)
         return self.ai_assistant
 
-    async def _handle_ai_event(self, account_id, client, event):
+    async def _handle_ai_event(self, account_id, client, event, *, collect=False):
         try:
             assistant = self.assistant()
             channel = await assistant.handle_channel_post(account_id, client, event)
-            chat = await assistant.handle_message(account_id, client, event)
+            chat = await assistant.handle_message(account_id, client, event, collect=collect)
             return channel or chat
         except Exception:
             logger.error('AI-анализ не завершён; автоматические действия пропущены')
@@ -191,7 +191,7 @@ class TelegramManager:
         - all_messages: 所有收到的消息
         """
         try:
-            if await self._handle_ai_event(account_id, client, event):
+            if await self._handle_ai_event(account_id, client, event, collect=True):
                 return
             msg = event.message
             is_reply_to_me = False

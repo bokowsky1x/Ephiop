@@ -6,14 +6,15 @@ LANGUAGE_LABELS = {
     'AMHARIC': 'Амхарский', 'AMHARIC_LATIN': 'Амхарский латиницей', 'OROMO': 'Оромо',
     'ENGLISH': 'Английский', 'RUSSIAN': 'Русский', 'UKRAINIAN': 'Украинский',
     'SPANISH': 'Испанский', 'PORTUGUESE': 'Португальский', 'FRENCH': 'Французский',
-    'ARABIC': 'Арабский', 'HINDI': 'Хинди', 'CHINESE': 'Китайский', 'TURKISH': 'Турецкий',
+    'ARABIC': 'Арабский', 'HINDI': 'Хинди', 'BENGALI': 'Бенгальский', 'CHINESE': 'Китайский', 'TURKISH': 'Турецкий',
     'INDONESIAN': 'Индонезийский', 'CUSTOM': 'Другой язык',
 }
 NOTICE_LANGUAGES = {'AMHARIC', 'AMHARIC_LATIN', 'OROMO', 'ENGLISH', 'RUSSIAN'}
+NON_LANGUAGE_TEXT = re.compile(r'\[PRIVATE\]|(?:https?://|www\.|t\.me/)\S+|(?<!\w)[@#][\w-]+', re.I)
 
 
 def has_language_hint(text):
-    return any(char.isalpha() for char in str(text or '').replace('[PRIVATE]', ''))
+    return any(char.isalpha() for char in NON_LANGUAGE_TEXT.sub('', str(text or '')))
 
 
 def parse_glossary(text):

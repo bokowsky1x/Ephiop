@@ -39,6 +39,7 @@ def create_app(telegram_manager=None):
         for name, definition in {
             'semantic_memory': 'BOOLEAN NOT NULL DEFAULT 0',
             'dialogue_enabled': 'BOOLEAN NOT NULL DEFAULT 0',
+            'dialogue_override': 'BOOLEAN NOT NULL DEFAULT 0',
             'image_generation_enabled': 'BOOLEAN NOT NULL DEFAULT 0',
             'dialogue_alias': "VARCHAR(40) NOT NULL DEFAULT ''",
             'dialogue_persona': "TEXT NOT NULL DEFAULT ''",
@@ -47,6 +48,7 @@ def create_app(telegram_manager=None):
             'training_admin_username': "VARCHAR(32) NOT NULL DEFAULT ''", 'training_admin_id': 'BIGINT',
             'project_name': "VARCHAR(100) NOT NULL DEFAULT ''", 'project_aliases': "TEXT NOT NULL DEFAULT ''",
             'project_moderation_action': "VARCHAR(20) NOT NULL DEFAULT 'OFF'",
+            'subscription_promo_code': "VARCHAR(64) NOT NULL DEFAULT ''",
             'block_external_links': 'BOOLEAN NOT NULL DEFAULT 0',
             'allowed_links': "TEXT NOT NULL DEFAULT ''",
             'allowed_sender_usernames': "TEXT NOT NULL DEFAULT ''",
@@ -69,6 +71,8 @@ def create_app(telegram_manager=None):
             'training_status': "VARCHAR(20) NOT NULL DEFAULT 'OPEN'",
             'analysis_attempts': 'INTEGER NOT NULL DEFAULT 0',
             'next_analysis_at': 'DATETIME', 'analysis_started_at': 'DATETIME',
+            'intake_id': 'INTEGER', 'intake_scope': 'VARCHAR(60)', 'intake_album_id': 'BIGINT',
+            'intake_reply_claimed': 'BOOLEAN NOT NULL DEFAULT 0',
             'telegram_edit_at': 'DATETIME',
             'sender_role': "VARCHAR(20) NOT NULL DEFAULT ''",
             'moderation_command_id': 'INTEGER',
@@ -84,6 +88,7 @@ def create_app(telegram_manager=None):
                 db.session.execute(text(f'ALTER TABLE ai_decisions ADD COLUMN {name} {definition}'))
         if 'training_needed' not in decision_columns:
             db.session.execute(text("UPDATE ai_decisions SET training_needed = 1 WHERE state = 'REVIEW' AND confidence > 0"))
+        db.session.execute(text('CREATE INDEX IF NOT EXISTS ix_ai_decisions_intake_id ON ai_decisions (intake_id)'))
         if 'preset_key' not in {column['name'] for column in inspect(db.engine).get_columns('ai_moderation_rules')}:
             db.session.execute(text('ALTER TABLE ai_moderation_rules ADD COLUMN preset_key VARCHAR(30)'))
             db.session.execute(text('CREATE UNIQUE INDEX IF NOT EXISTS uq_ai_moderation_preset ON ai_moderation_rules (agent_id, preset_key)'))
@@ -101,6 +106,8 @@ def create_app(telegram_manager=None):
                                  'embedding': 'JSON', 'embedding_hash': "VARCHAR(64) DEFAULT ''"}.items():
             if name not in example_columns:
                 db.session.execute(text(f'ALTER TABLE ai_examples ADD COLUMN {name} {definition}'))
+        from ai_moderation import migrate_chat_spam
+        migrate_chat_spam()
         task_columns = {column['name'] for column in inspect(db.engine).get_columns('scheduled_tasks')}
         for name, definition in {
             'once_at': 'DATETIME', 'send_immediately': 'BOOLEAN DEFAULT 0',

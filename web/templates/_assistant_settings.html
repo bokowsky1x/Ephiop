@@ -42,11 +42,18 @@
 {% if creating or tab == 'dialogue' %}
 <fieldset class="mb-4">
   <legend class="fs-6 fw-semibold">Когда отвечать</legend>
+  {% if agent and agent.shared_agent_id %}
+  {{ option('dialogue_override', 'Отдельные настройки ответов для этого чата') }}
+  <p class="form-text">Включите, чтобы настроить два пункта ниже. По умолчанию чат берёт их из <a href="{{ url_for('assistant.edit', agent_id=primary_agent.id, tab='dialogue') }}">настроек основного агента</a>, где также задаются имя и характер.</p>
+  {% endif %}
   {{ option('dialogue_enabled', 'Вести диалог при прямом обращении') }}
   {{ option('community_replies', 'Приветствовать и отвечать в общей беседе') }}
+  {% if creating or not agent.shared_agent_id %}
   {{ option('image_generation_enabled', 'Разрешить платную генерацию изображений: одна попытка на участника за 24 часа') }}
   <div class="form-text">При включённых диалогах и в режиме AUTO. Например: «Бендер, нарисуй туманное озеро».</div>
+  {% endif %}
 </fieldset>
+{% if creating or not agent.shared_agent_id %}
 <div class="mb-3">
   <label class="form-label" for="agent-dialogue-alias">Имя для обращения</label>
   <input class="form-control" id="agent-dialogue-alias" name="dialogue_alias" value="{{ agent.dialogue_alias if agent else '' }}" maxlength="40" placeholder="Бендер">
@@ -56,6 +63,7 @@
   <label class="form-label" for="agent-dialogue-persona">Характер</label>
   <textarea class="form-control" id="agent-dialogue-persona" name="dialogue_persona" rows="4" maxlength="600" placeholder="Дружелюбный ретро-робот. Короткие ответы, лёгкая ирония, шутки без подколов.">{{ agent.dialogue_persona if agent else '' }}</textarea>
 </div>
+{% endif %}
 {% endif %}
 {% if creating or tab == 'advanced' %}
 <div class="row g-3">
@@ -117,6 +125,18 @@
   </select>
   <div id="agent-project-moderation-help" class="form-text">Срабатывает, когда агент уверенно определяет, что речь о другом проекте в той же сфере.</div>
 </fieldset>
+{% endif %}
+<fieldset class="mb-4">
+  <legend class="fs-6 fw-semibold">Промокод</legend>
+  <label for="agent-subscription-promo" class="form-label">Актуальный промокод за подписку</label>
+  <input id="agent-subscription-promo" name="subscription_promo_code" class="form-control" maxlength="64" value="{{ agent.subscription_promo_code if agent else '' }}" spellcheck="false" aria-describedby="agent-subscription-promo-help" {% if agent and agent.shared_agent_id %}readonly{% else %}pattern="[A-Za-z0-9_\-]{1,64}"{% endif %}>
+  {% if agent and agent.shared_agent_id %}
+  <div id="agent-subscription-promo-help" class="form-text">Код меняется в <a href="{{ url_for('assistant.edit', agent_id=primary_agent.id, tab='moderation') }}">модерации основного агента</a>.</div>
+  {% else %}
+  <div id="agent-subscription-promo-help" class="form-text">Агент выдаёт сохранённый код по запросу. Оставьте поле пустым, чтобы приостановить выдачу.</div>
+  {% endif %}
+</fieldset>
+{% if creating or not agent.shared_agent_id %}
 <fieldset class="mb-4">
   <legend class="fs-6 fw-semibold">Сторонние ссылки и приглашения</legend>
   {{ option('block_external_links', 'Блокировать ссылки вне белого списка') }}
@@ -142,7 +162,7 @@
   <legend class="fs-6 fw-semibold">Обучение из Telegram</legend>
   <label for="training-admin-username" class="form-label">@username администратора</label>
   <input id="training-admin-username" name="training_admin_username" class="form-control" maxlength="33" placeholder="@username" value="{{ '@' ~ agent.training_admin_username if agent and agent.training_admin_username else '' }}" aria-describedby="training-admin-help">
-  <div id="training-admin-help" class="form-text">Ответьте на сообщение словом «спам» или «spam». Для изображения без подписи добавьте описание через двоеточие. Команда требует прав удаления и бана у администратора и у аккаунта агента.</div>
+  <div id="training-admin-help" class="form-text">Ответьте на сообщение словом «спам» или «spam». После удаления и бана пример будет доступен во всех чатах этого агента. Для изображения без подписи добавьте описание через двоеточие. Команда требует прав удаления и бана у администратора и у аккаунта агента.</div>
 </fieldset>
 {% endif %}
 <fieldset class="border-top mt-4 pt-3">

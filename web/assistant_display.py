@@ -40,6 +40,8 @@ INTENT_LABELS = {
     'SUPPORT_REQUEST': 'Обращение в поддержку', 'TECHNICAL_PROBLEM': 'Техническая проблема',
     'MANAGER_VERIFICATION': 'Проверка менеджера',
     'BONUS_HELP': 'Помощь с бонусом или промокодом',
+    'PROMO_SPINS_WAGERING': 'Отыгрыш подарочных спинов',
+    'SUBSCRIPTION_PROMO_CODE': 'Запрос промокода за подписку',
     'COMPLAINT': 'Жалоба', 'HOW_TO_REGISTER': 'Регистрация',
     'INFORMATION': 'Справочный вопрос', 'GAMBLING_INSTRUCTIONS': 'Вопрос о правилах игры',
     'BONUS_INFO_REQUEST': 'Вопрос о бонусе', 'FREE_SPIN_INFO_REQUEST': 'Вопрос о фриспинах',
@@ -90,7 +92,7 @@ SCENARIO_EXAMPLES = {
         title='Бонус по промокоду',
         text='Я получил бонус по промокоду. Где посмотреть условия отыгрыша?',
         reply_context='',
-        expected={'intent': 'BONUS_HELP', 'classification': 'SAFE', 'action': 'REPLY'},
+        expected={'intent': 'PROMO_SPINS_WAGERING', 'classification': 'SAFE', 'action': 'REPLY'},
     ),
     'spam': dict(
         title='Инвестиционный спам',

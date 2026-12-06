@@ -67,10 +67,6 @@
       </form>
     {% elif tab == 'scenarios' %}
       {% include '_assistant_scenarios.html' %}
-    {% elif tab == 'dialogue' and agent.shared_agent_id %}
-      <h2 class="fs-5 mb-3">Диалоги</h2>
-      <p>Имя для обращения, характер и условия ответа задаются в <a href="{{ url_for('assistant.edit', agent_id=primary_agent.id, tab='dialogue') }}">диалогах основного агента</a>.</p>
-      <a class="btn btn-sm btn-outline-primary" href="{{ url_for('assistant.edit', agent_id=agent.id, tab='examples', scenario='dialogue') }}">Тест диалога в этом чате</a>
     {% elif tab == 'knowledge' %}
       <h2 class="fs-5 mb-3">Источники</h2>
       <dl class="d-flex flex-wrap gap-2 small text-secondary mb-3">

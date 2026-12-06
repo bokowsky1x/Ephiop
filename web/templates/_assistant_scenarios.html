@@ -42,12 +42,12 @@
       <div class="col-12">
         <label class="form-label" for="manager-verification-text">Ответ на вопрос «Это настоящий менеджер?»</label>
         <textarea id="manager-verification-text" name="manager_verification_text" class="form-control" rows="3" maxlength="500" aria-describedby="manager-verification-help" placeholder="По скриншоту нельзя подтвердить личность. Проверьте контакт через официальную поддержку. Никому не отправляйте пароли, коды или деньги по просьбе из личных сообщений.">{{ agent.manager_verification_text }}</textarea>
-        <div id="manager-verification-help" class="form-text">Агент отправляет этот текст как есть. Если поле пустое, вопрос попадёт на ручную проверку.</div>
+        <div id="manager-verification-help" class="form-text">Задайте текст на языке чата. При необходимости агент переведёт его на язык автора. Пустое поле оставляет вопрос на ручной проверке.</div>
       </div>
       <div class="col-12">
         <label class="form-label" for="bonus-help-text">Ответ про бонусы и промокоды</label>
         <textarea id="bonus-help-text" name="bonus_help_text" class="form-control" rows="3" maxlength="500" aria-describedby="bonus-help" placeholder="Условия отыгрыша указаны в официальных правилах акции. Если статус или прогресс бонуса непонятен, обратитесь в официальную поддержку.">{{ agent.bonus_help_text }}</textarea>
-        <div id="bonus-help" class="form-text">Укажите текст на языке этого чата. Агент отправит его как есть. Пустое поле оставляет вопросы на ручной проверке.</div>
+        <div id="bonus-help" class="form-text">Для отыгрыша подарочных спинов по промокоду действует общий ответ. Здесь можно задать текст для остальных вопросов о бонусах. Пустое поле оставляет их на ручной проверке.</div>
       </div>
       <div class="col-12"><div class="form-check"><input id="support-enabled" name="support_router" class="form-check-input" type="checkbox" {{ 'checked' if agent.support_router }}><label class="form-check-label" for="support-enabled">Направлять в официальную поддержку</label></div></div>
       <div class="col-12"><button class="btn btn-primary" type="submit"><i class="bi bi-check2 me-1"></i>Сохранить поддержку</button></div>

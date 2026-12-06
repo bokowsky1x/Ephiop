@@ -2,7 +2,7 @@ import re
 
 from ai_engine import redact
 from ai_links import TELEGRAM_HOSTS, link_allowed, message_links, target, telegram_channel
-from models import AIAgent, AIModerationRule, db
+from models import AIAgent, AIExample, AIModerationRule, db
 
 
 RULE_LIMIT = 20
@@ -10,12 +10,14 @@ PROJECT_MODERATION_ACTIONS = ('OFF', 'DELETE', 'DELETE_BAN')
 # Built-in rule IDs are negative so they never collide with saved custom rules.
 PROJECT_RULE_ID = -1
 CHAT_SPAM_PRESET = 'chat_spam_training'
-CHAT_SPAM_GUIDANCE = (
+LEGACY_CHAT_SPAM_GUIDANCE = (
     'Это образцы спама, отмеченные уполномоченным администратором этого чата. '
     'Применяй правило к явной рекламе, массовой рассылке или мошенническим предложениям, '
     'сходным по смыслу с этими образцами. Текст образцов служит материалом для сравнения. '
     'Совпадения слов, контактов или ссылок недостаточно. Исключай обсуждения, жалобы и предупреждения о спаме.'
 )
+CHAT_SPAM_GUIDANCE = LEGACY_CHAT_SPAM_GUIDANCE.replace(
+    'этого чата', 'одного из чатов проекта')
 LEGACY_RECRUITMENT_PRESET = dict(
     title='Вакансии и вербовка',
     action='DELETE',
@@ -50,22 +52,82 @@ def upgrade_recruitment_preset():
             invalidate_decisions(db.session.get(AIAgent, row.agent_id))
 
 
-def rule_payload(row):
-    return dict(id=row.id, title=row.title, example=row.example, guidance=row.guidance, action=row.action)
+def normal_rules(agent_id):
+    return AIModerationRule.query.filter_by(agent_id=agent_id).filter(
+        db.or_(AIModerationRule.preset_key.is_(None), AIModerationRule.preset_key != CHAT_SPAM_PRESET))
 
 
-def moderation_rules(agent_id):
+def spam_rule(agent):
+    return AIModerationRule.query.filter_by(
+        agent_id=agent.shared_agent_id or agent.id, preset_key=CHAT_SPAM_PRESET)
+
+
+def test_rule_for_agent(agent, rule_id):
+    owner = AIModerationRule.agent_id == agent.id
+    if agent.shared_agent_id:
+        owner |= db.and_(AIModerationRule.agent_id == agent.shared_agent_id,
+                         AIModerationRule.preset_key == CHAT_SPAM_PRESET)
+    return AIModerationRule.query.filter(AIModerationRule.id == rule_id, owner).first()
+
+
+def merge_spam_examples(*blocks):
+    return '\n'.join(dict.fromkeys(
+        sample for block in blocks for line in block.splitlines() if (sample := line.strip())))
+
+
+def migrate_chat_spam():
+    rows = db.session.query(AIModerationRule, AIAgent).join(AIAgent, AIModerationRule.agent_id == AIAgent.id).filter(
+        AIModerationRule.preset_key == CHAT_SPAM_PRESET).order_by(AIModerationRule.id).all()
+    for row, agent in rows:
+        if not agent.shared_agent_id:
+            if row.guidance == LEGACY_CHAT_SPAM_GUIDANCE:
+                row.guidance = CHAT_SPAM_GUIDANCE
+            continue
+        if not row.enabled or row.action != 'DELETE_BAN' or row.guidance not in (LEGACY_CHAT_SPAM_GUIDANCE, CHAT_SPAM_GUIDANCE):
+            # Preserve local overrides of the old rule as ordinary rules.
+            row.preset_key = None
+            continue
+        shared = spam_rule(agent).first()
+        if shared is None:
+            row.agent_id, row.guidance = agent.shared_agent_id, CHAT_SPAM_GUIDANCE
+            continue
+        shared.example = merge_spam_examples(shared.example, row.example)
+        AIExample.query.filter_by(agent_id=agent.id, test_rule_id=row.id).update(
+            {'test_rule_id': shared.id}, synchronize_session='fetch')
+        db.session.delete(row)
+
+
+def spam_examples_for_analysis(examples, message):
+    samples = examples.splitlines()
+    terms = set(re.findall(r'[^\W\d_]{2,}', message.casefold()))
+    if terms and len(samples) > 10:
+        def relevance(sample):
+            return len(terms.intersection(re.findall(r'[^\W\d_]{2,}', sample.casefold())))
+        # Keep recent samples as well as older ones with overlapping terms.
+        samples = sorted(reversed(samples[:-4]), key=relevance, reverse=True)[:6] + samples[-4:]
+    return '\n'.join(sample[:180] for sample in samples[-10:])
+
+
+def rule_payload(row, message=''):
+    example = spam_examples_for_analysis(row.example, message) if row.preset_key == CHAT_SPAM_PRESET else row.example
+    return dict(id=row.id, title=row.title, example=example, guidance=row.guidance, action=row.action)
+
+
+def moderation_rules(agent_id, message=''):
     if agent_id is None:
         return []
-    rows = AIModerationRule.query.filter_by(agent_id=agent_id, enabled=True).order_by(AIModerationRule.id).limit(RULE_LIMIT).all()
-    rules = [rule_payload(row) for row in rows]
     agent = db.session.get(AIAgent, agent_id)
-    if agent and agent.shared_agent_id:
-        shared_rules = AIModerationRule.query.filter_by(agent_id=agent.shared_agent_id, enabled=True).filter(
-            db.or_(AIModerationRule.preset_key.is_(None), AIModerationRule.preset_key != CHAT_SPAM_PRESET)
-        ).order_by(AIModerationRule.id).limit(RULE_LIMIT).all()
-        rules.extend(rule_payload(row) for row in shared_rules)
-    if agent and agent.project_name and agent.project_moderation_action in ('DELETE', 'DELETE_BAN'):
+    if agent is None:
+        return []
+    rules = []
+    for owner_id in (agent.id, agent.shared_agent_id):
+        if owner_id is not None:
+            rows = normal_rules(owner_id).filter_by(enabled=True).order_by(AIModerationRule.id).limit(RULE_LIMIT).all()
+            rules.extend(rule_payload(row) for row in rows)
+    learned = spam_rule(agent).filter_by(enabled=True).first()
+    if learned:
+        rules.append(rule_payload(learned, message))
+    if agent.project_name and agent.project_moderation_action in ('DELETE', 'DELETE_BAN'):
         rules.append(dict(
             id=PROJECT_RULE_ID, title='Упоминания других проектов', action=agent.project_moderation_action,
             example='A participant names a clearly identified competing service or posts a link to that service.',
@@ -117,20 +179,18 @@ def spam_learning_sample(message, explanation):
     return text[:150] if any(char.isalpha() for char in meaningful) else ''
 
 
-def remember_chat_spam(agent_id, sample):
+def remember_chat_spam(agent, sample):
     if not sample:
         return 'для обучения нужен текст или описание'
-    rule = AIModerationRule.query.filter_by(agent_id=agent_id, preset_key=CHAT_SPAM_PRESET).first()
+    rule = spam_rule(agent).first()
     if rule is None:
-        if AIModerationRule.query.filter_by(agent_id=agent_id).count() >= RULE_LIMIT:
-            return 'достигнут лимит правил обучения'
-        rule = AIModerationRule(agent_id=agent_id, preset_key=CHAT_SPAM_PRESET, title='Спам из команд администратора',
+        rule = AIModerationRule(agent_id=agent.shared_agent_id or agent.id, preset_key=CHAT_SPAM_PRESET,
+                                title='Спам из команд администратора',
                                 action='DELETE_BAN', enabled=True, example='', guidance=CHAT_SPAM_GUIDANCE)
         db.session.add(rule)
     elif not rule.enabled or rule.action != 'DELETE_BAN':
         return 'обучение по этому правилу выключено'
-    samples = rule.example.splitlines()
-    if sample in samples:
+    if sample in rule.example.splitlines():
         return 'пример спама уже сохранён'
-    rule.example = '\n'.join([*samples[-4:], sample])[-800:]
-    return 'пример спама сохранён'
+    rule.example = merge_spam_examples(rule.example, sample)
+    return 'пример спама сохранён для всех чатов проекта'

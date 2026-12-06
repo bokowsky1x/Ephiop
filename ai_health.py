@@ -45,7 +45,7 @@ def checks(app, agent, telegram=None):
     templates_ready = agent.fallback_language in NOTICE_LANGUAGES or bool(agent.privacy_text and (agent.support_text or not agent.support_router))
     rows.append(check_row('language', 'Язык и регион', 'ok' if templates_ready else 'warning',
         f'{LANGUAGE_LABELS.get(agent.fallback_language, agent.fallback_language)}; профиль: {agent.language_profile}. ' +
-        ('Шаблоны безопасности доступны; для других языков без шаблона — проверка человеком.' if templates_ready else
+        ('Агент при необходимости переводит шаблоны на язык автора.' if templates_ready else
          'Задайте проверенные тексты предупреждения и поддержки на выбранном языке.')))
     rows.append(check_row('support_contact', 'Контакт поддержки', 'ok' if agent.support_contact else 'warning',
                           agent.support_contact or 'Не задан: ответы не содержат email или ссылки поддержки'))

@@ -10,7 +10,8 @@ from ai_engine import normalize_image, redact
 from ai_examples import (EXPECTED_VALUES, check_replay_limit, evaluate_replay, invalidate_decisions,
                          replay_snapshot, validate_approval)
 from ai_locales import LANGUAGE_LABELS
-from models import AIAgent, AIDecision, AIExample, AIMessage, AIModerationRule, AIReplayRun, db
+from ai_moderation import rule_payload, test_rule_for_agent
+from models import AIAgent, AIDecision, AIExample, AIMessage, AIReplayRun, db
 from web.assistant_display import SCENARIO_EXAMPLES
 from web.routes.assistant import assistant_bp, fail
 
@@ -33,10 +34,10 @@ def example_context(agent):
     rule_id = request.args.get('rule', type=int)
     test_rule = None
     if rule_id:
-        rule = AIModerationRule.query.filter_by(id=rule_id, agent_id=agent.id).first()
+        rule = test_rule_for_agent(agent, rule_id)
         if rule:
             test_rule = rule
-            prefill.update(title=rule.title, text=rule.example, reply_context='', addressed_to_agent=False,
+            prefill.update(title=rule.title, text=rule_payload(rule)['example'], reply_context='', addressed_to_agent=False,
                            expected=dict(intent='COMMUNITY_RULE_VIOLATION', classification='RULE_VIOLATION', action=rule.action))
     source = None
     if request.args.get('correct', '').isdigit():
@@ -114,7 +115,7 @@ def add_example(agent_id):
             source_id = source.id
         test_rule_id = None
         if request.form.get('test_rule_id'):
-            rule = AIModerationRule.query.filter_by(id=request.form.get('test_rule_id', type=int), agent_id=agent_id).first()
+            rule = test_rule_for_agent(agent, request.form.get('test_rule_id', type=int))
             if not rule or rule.created_at.isoformat() != request.form.get('test_rule_created_at'):
                 raise ValueError('Правило изменилось. Обновите страницу')
             test_rule_id = rule.id

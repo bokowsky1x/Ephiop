@@ -14,7 +14,8 @@ import test_ai_training as fixtures
 from ai_assistant import policy
 from ai_engine import analyze
 from ai_examples import evaluate_replay, replay_snapshot
-from ai_moderation import CHAT_SPAM_PRESET, PROJECT_RULE_ID, moderation_rules
+from ai_moderation import (CHAT_SPAM_PRESET, LEGACY_CHAT_SPAM_GUIDANCE, PROJECT_RULE_ID,
+                           migrate_chat_spam, moderation_rules)
 from models import AIAgent, AIDecision, AIExample, AIMessage, AIModerationRule, AIReplayRun, db
 
 
@@ -246,6 +247,70 @@ class CombinedTests(unittest.TestCase):
         _, model = self.handle(self.event(helpers.message(100, 'Оплата за задания, подробности в личку')), ignored)
         self.assertEqual(model.call_args.args[1]['moderation_rules'], moderation_rules(self.agent.id))
         self.assertEqual(model.call_args.args[1]['moderation_rules'][0]['id'], rule.id)
+
+    def test_spam_from_linked_chat_is_learned_once_for_the_whole_agent(self):
+        self.set_training_admin()
+        other_chat = AIAgent(shared_agent_id=self.agent.id, chat_id='-100777', name=self.agent.name,
+                             account_id=self.account_id, consent=True, mode='ASSIST', fallback_language='ENGLISH',
+                             allow_delete=True, allow_ban=True, training_admin_username='nightadmin')
+        unrelated = AIAgent(chat_id='-100999', name=self.agent.name, account_id=self.account_id,
+                            consent=True, mode='OBSERVE')
+        db.session.add_all([other_chat, unrelated])
+        db.session.commit()
+        original_permissions = self.telegram.get_permissions
+
+        async def rights(chat, user):
+            if user == 45:
+                return SimpleNamespace(is_creator=True)
+            return await original_permissions(chat, user)
+
+        self.telegram.get_permissions = rights
+        sample = 'Pay a fee before you can apply for this job'
+        for chat_id, message_id in ((-100777, 1), (-100123, 2)):
+            self.event(helpers.message(message_id, sample), chat_id=chat_id)
+            command = self.event(helpers.message(20 + message_id, 'spam', reply_to_msg_id=message_id),
+                                 user_id=45, chat_id=chat_id)
+            self.handle(command)[1].assert_not_awaited()
+        rule = AIModerationRule.query.filter_by(preset_key=CHAT_SPAM_PRESET).one()
+        self.assertEqual((rule.agent_id, rule.example), (self.agent.id, sample))
+        self.assertEqual([action[0] for action in self.telegram.banned], [-100777, -100123])
+
+        new_chat = AIAgent(shared_agent_id=self.agent.id, chat_id='-100555', name=self.agent.name,
+                           account_id=self.account_id, consent=True, mode='OBSERVE')
+        db.session.add(new_chat)
+        db.session.commit()
+        ignored = helpers.decision_result(intent='SIMPLE_REACTION', action='IGNORE', reply='')
+        for chat_id in (-100123, -100777, -100555, -100999):
+            event = self.event(helpers.message(50, 'Example to analyze'), chat_id=chat_id)
+            model = self.handle(event, ignored)[1]
+            rules = model.call_args.args[1]['moderation_rules']
+            self.assertEqual([(row['id'], row['example']) for row in rules],
+                             [] if chat_id == -100999 else [(rule.id, sample)])
+
+    def test_chat_spam_migration_preserves_examples_and_relinks_saved_tests(self):
+        db.session.add_all([
+            AIAgent(shared_agent_id=self.agent.id, chat_id='-100777', name='First linked chat'),
+            AIAgent(shared_agent_id=self.agent.id, chat_id='-100888', name='Second linked chat'),
+        ])
+        db.session.flush()
+        first, second = AIAgent.query.filter_by(shared_agent_id=self.agent.id).order_by(AIAgent.id).all()
+        options = dict(preset_key=CHAT_SPAM_PRESET, guidance=LEGACY_CHAT_SPAM_GUIDANCE)
+        primary_rule = self.rule('DELETE_BAN', example='Общий пример', **options)
+        first_rule = self.rule('DELETE_BAN', agent_id=first.id, example='Общий пример\nРеклама подработки', **options)
+        self.rule('DELETE_BAN', agent_id=second.id, example='Fake investment schemes', **options)
+        example = AIExample(agent_id=first.id, title='Test rule', text='Реклама подработки',
+                            test_rule_id=first_rule.id)
+        db.session.add(example)
+        db.session.commit()
+
+        for _ in range(2):
+            migrate_chat_spam()
+            db.session.commit()
+        rows = AIModerationRule.query.filter_by(preset_key=CHAT_SPAM_PRESET).all()
+        self.assertEqual([row.id for row in rows], [primary_rule.id])
+        self.assertEqual(rows[0].example.splitlines(), ['Общий пример', 'Реклама подработки', 'Fake investment schemes'])
+        self.assertEqual(example.test_rule_id, primary_rule.id)
+        self.assertEqual(replay_snapshot(self.app, first, example)['rules'], moderation_rules(second.id))
 
     def test_spam_command_requires_both_matching_account_and_current_rights(self):
         self.set_training_admin()

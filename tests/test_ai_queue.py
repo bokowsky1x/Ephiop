@@ -1,6 +1,7 @@
 import asyncio
 from datetime import datetime, timedelta
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -38,6 +39,80 @@ class QueueTests(unittest.TestCase):
         db.session.expire_all()
         return ai
 
+    def receive(self, *events):
+        async def dispatch():
+            for event in events:
+                await self.manager._handle_incoming_message(self.account_id, self.telegram, event)
+
+        with patch('ai_assistant.analyze', new=AsyncMock()) as model:
+            asyncio.run(dispatch())
+            model.assert_not_awaited()
+        AIDecision.query.filter_by(state='QUEUED').update(
+            {'next_analysis_at': datetime.utcnow() - timedelta(seconds=1)})
+        db.session.commit()
+
+    def test_text_album_and_follow_up_are_analyzed_once_and_get_one_reply(self):
+        self.setup_agent(mode='AUTO', vision=True, language_profile='general', fallback_language='RUSSIAN')
+        self.receive(
+            self.event(message(1, 'Депозит не зачислился')),
+            self.event(message(2, '', photo=SimpleNamespace(id=102), grouped_id=44)),
+            self.event(message(3, '', photo=SimpleNamespace(id=103), grouped_id=44)),
+            self.event(message(4, 'Помогите пожалуйста')),
+            self.event(message(4, 'Помогите пожалуйста')),
+        )
+        async def picture(client, part):
+            return {'type': 'input_image', 'photo': part.photo.id} if part.photo else None
+
+        result = decision_result(language='RUSSIAN', intent='DEPOSIT_PROBLEM', reply='')
+        with patch('ai_queue.image_content', side_effect=picture):
+            model = self.drain(result)
+        model.assert_awaited_once()
+        _, payload, images = model.call_args.args
+        self.assertEqual(payload['message_part_count'], 4)
+        self.assertIn('Депозит не зачислился', payload['message'])
+        self.assertIn('Помогите пожалуйста', payload['message'])
+        self.assertEqual([image['photo'] for image in images], [102, 103])
+        self.assertEqual(len(self.telegram.sent), 1)
+        self.assertEqual(self.telegram.sent[0][2]['reply_to'], 1)
+        self.assertEqual([row.state for row in AIDecision.query.order_by(AIDecision.id)],
+                         ['SENT', 'IGNORED', 'IGNORED', 'IGNORED'])
+        self.drain(result).assert_not_awaited()
+
+    def test_intake_moderation_rechecks_the_exact_message_and_answers_once(self):
+        self.setup_agent(mode='AUTO', vision=True, allow_delete=True, chat_cooldown=0,
+                         user_cooldown=0, intent_cooldown=0)
+        self.receive(
+            self.event(message(1, 'My deposit is missing')),
+            self.event(message(2, '', photo=SimpleNamespace(id=100))),
+        )
+        payment = decision_result(intent='PAYMENT_DATA', classification='PAYMENT_DATA', action='DELETE', reply='')
+        support = decision_result(intent='DEPOSIT_PROBLEM', reply='')
+
+        async def picture(client, part):
+            return {'type': 'input_image'} if part.photo else None
+
+        with patch('ai_queue.image_content', side_effect=picture), patch('ai_assistant.image_content', side_effect=picture):
+            self.drain(payment).assert_awaited_once()
+            self.assertEqual(self.telegram.deleted, [])
+            self.assertEqual(self.telegram.sent, [])
+            self.drain(support).assert_awaited_once()
+            self.drain(payment).assert_awaited_once()
+        self.assertEqual(self.telegram.deleted, [2])
+        self.assertEqual(len(self.telegram.sent), 1)
+
+    def test_intake_keeps_authors_and_forum_topics_separate(self):
+        self.setup_agent(mode='OBSERVE')
+        topic = SimpleNamespace(forum_topic=True, reply_to_top_id=20)
+        self.receive(
+            self.event(message(1, 'One'), user_id=22),
+            self.event(message(2, 'Two in the same chat'), user_id=23),
+            self.event(message(3, 'Different topic', reply_to=topic, reply_to_msg_id=20), user_id=22),
+        )
+        self.assertEqual(len({row.intake_id for row in AIDecision.query.all()}), 3)
+        model = self.drain()
+        model.assert_awaited_once()
+        self.assertEqual(model.call_args.args[1]['message'], 'One')
+
     def test_rate_limit_persists_message_without_spending_attempt(self):
         self.setup_agent(mode='AUTO')
         self.assistant.analysis_times[self.agent.id].extend([time.monotonic()] * 12)
@@ -53,6 +128,35 @@ class QueueTests(unittest.TestCase):
         self.drain().assert_awaited_once()
         self.assertEqual(self.latest().state, 'SENT')
         self.assertEqual(len(self.telegram.sent), 1)
+
+    def test_ten_chats_on_one_account_are_drained_in_bounded_batches(self):
+        self.setup_agent(mode='OBSERVE')
+        chats = [self.agent, *(AIAgent(name=f'Chat {index}', chat_id=f'-10077{index}', account_id=self.account_id,
+                                     mode='OBSERVE', consent=True, shared_agent_id=self.agent.id)
+                              for index in range(9))]
+        db.session.add_all(chats[1:])
+        db.session.commit()
+        for chat in chats:
+            self.assistant._queue_message(chat, self.event(message(sender_id=22), chat_id=int(chat.chat_id)))
+        active, peak = 0, 0
+
+        async def analyze(*args):
+            nonlocal active, peak
+            active += 1
+            peak = max(active, peak)
+            await asyncio.sleep(0)
+            active -= 1
+            return decision_result(intent='SIMPLE_REACTION', action='IGNORE', reply='')
+
+        async def drain():
+            for _ in range(3):
+                await self.assistant.process_queue()
+
+        with patch('ai_assistant.analyze', new=AsyncMock(side_effect=analyze)) as model:
+            asyncio.run(drain())
+        self.assertEqual(model.await_count, 10)
+        self.assertEqual(AIDecision.query.filter_by(state='OBSERVED').count(), 10)
+        self.assertLessEqual(peak, 4)
 
     def test_transient_analysis_retries_same_decision_and_sends_once(self):
         self.setup_agent(mode='AUTO')

@@ -92,12 +92,12 @@ class ExampleTests(unittest.TestCase):
         self.assertEqual(self.agent.fallback_language, 'CUSTOM')
         self.assertEqual(privacy_warning('CUSTOM', agent=self.agent), 'Please remove private details.')
 
-    def test_notice_without_translation_is_reviewed_not_sent_in_wrong_language(self):
+    def test_notice_without_a_local_template_has_an_approved_source_for_translation(self):
         from types import SimpleNamespace
         decision = SimpleNamespace(**helpers.decision_result(language='SPANISH', intent='DEPOSIT_PROBLEM'), has_image=False)
         state, _ = policy(self.agent, decision, [])
-        self.assertEqual(state, 'REVIEW')
-        self.assertEqual(decision.reply, '')
+        self.assertEqual(state, 'READY')
+        self.assertIn('официальную поддержку', decision.reply)
 
     def test_save_requires_anonymization_and_valid_labels(self):
         self.add(anonymized='')
@@ -386,7 +386,7 @@ class ExampleTests(unittest.TestCase):
                 for column in ('language_profile', 'custom_language', 'language_instructions', 'glossary',
                                'support_contact', 'support_text', 'manager_verification_text', 'bonus_help_text', 'privacy_text', 'dialogue_enabled',
                                'dialogue_alias', 'dialogue_persona', 'block_external_links', 'allowed_links', 'allowed_sender_usernames',
-                               'project_name', 'project_aliases', 'project_moderation_action'):
+                               'project_name', 'project_aliases', 'project_moderation_action', 'subscription_promo_code'):
                     db.session.execute(text(f'ALTER TABLE ai_agents DROP COLUMN {column}'))
                 for table in ('ai_decisions', 'ai_examples'):
                     db.session.execute(text(f'ALTER TABLE {table} DROP COLUMN addressed_to_agent'))
@@ -406,6 +406,7 @@ class ExampleTests(unittest.TestCase):
                     self.assertEqual(agent.support_contact, 'support@betjam.com')
                     self.assertEqual(agent.manager_verification_text, '')
                     self.assertEqual(agent.bonus_help_text, '')
+                    self.assertEqual(agent.subscription_promo_code, '')
                     self.assertFalse(agent.allow_delete)
                     self.assertFalse(agent.dialogue_enabled)
                     self.assertFalse(agent.block_external_links)
@@ -423,7 +424,7 @@ class LanguageTests(unittest.TestCase):
     def test_unicode_hint_and_no_ocr_or_private_placeholder_hint(self):
         for sample in ('Привет', 'مرحبا', '你好', 'ሰላም', 'Hi'):
             self.assertTrue(has_language_hint(sample))
-        for sample in ('[PRIVATE]', '12345', '?!'):
+        for sample in ('[PRIVATE]', '12345', '?!', 'https://example.org @admin #promo'):
             self.assertFalse(has_language_hint(sample))
 
     def test_general_profile_does_not_require_ethiopian_dictionary(self):

@@ -4,7 +4,7 @@ from itsdangerous import BadSignature, URLSafeTimedSerializer
 from ai_engine import redact
 from ai_examples import EXPECTED_VALUES, invalidate_decisions, validate_approval
 from ai_training import FINISHED, question_groups
-from ai_moderation import MODERATION_PRESETS, RULE_LIMIT
+from ai_moderation import CHAT_SPAM_PRESET, MODERATION_PRESETS, RULE_LIMIT, normal_rules
 from models import AIAgent, AIDecision, AIExample, AIMessage, AIModerationRule, db
 from web.routes.assistant import assistant_bp, fail
 from web.routes.assistant_examples import ensure_agent
@@ -97,8 +97,8 @@ def teach(agent_id, decision_id):
                     raise ValueError('Для правила удаления/бана выберите нарушение правила сообщества и ситуацию «Спам» или «Нарушение правила сообщества»')
                 if request.form.get('confirm_rule') != 'on':
                     raise ValueError('Подтвердите сохранение этого примера как правила модерации')
-                if AIModerationRule.query.filter_by(agent_id=agent.id).count() >= 20:
-                    raise ValueError('Не больше 20 правил на чат')
+                if normal_rules(agent.id).count() >= RULE_LIMIT:
+                    raise ValueError(f'Не больше {RULE_LIMIT} правил на чат')
                 artifact = AIModerationRule(agent_id=agent.id, title=f'Нарушение из сообщения #{decision.message_id}',
                     example=field('text', 800), guidance=field('guidance', 600), action=expected['action'],
                     enabled=request.form.get('rule_enabled') == 'on')
@@ -135,7 +135,7 @@ def install_presets(agent_id):
     agent = AIAgent.query.get_or_404(agent_id)
     try:
         ensure_editable(agent)
-        rows = AIModerationRule.query.filter_by(agent_id=agent.id).all()
+        rows = normal_rules(agent.id).all()
         installed = {row.preset_key for row in rows}
         missing = {key: preset for key, preset in MODERATION_PRESETS.items() if key not in installed}
         if len(rows) + len(missing) > RULE_LIMIT:
@@ -178,11 +178,14 @@ def save_rule(agent_id, rule_id=None):
             if action not in ('DELETE', 'BAN', 'DELETE_BAN'):
                 raise ValueError('Действие правила: удаление, бан или удаление и бан')
             if not rule:
-                if AIModerationRule.query.filter_by(agent_id=agent.id).count() >= RULE_LIMIT:
+                if normal_rules(agent.id).count() >= RULE_LIMIT:
                     raise ValueError(f'Не больше {RULE_LIMIT} правил на чат')
                 rule = AIModerationRule(agent_id=agent.id)
                 db.session.add(rule)
-            rule.title, rule.example, rule.guidance = field('title', 100), field('example', 800), field('guidance', 600)
+            example_limit = max(800, len(rule.example)) if rule.preset_key == CHAT_SPAM_PRESET else 800
+            rule.title = field('title', 100)
+            rule.example = field('example', example_limit)
+            rule.guidance = field('guidance', 600)
             rule.action, rule.enabled = action, request.form.get('enabled') == 'on'
         invalidate_decisions(agent, include_linked_chats=True)
         db.session.commit()

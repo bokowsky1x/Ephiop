@@ -22,17 +22,18 @@ assistant_bp = Blueprint('assistant', __name__)
 MODES = ('OFF', 'OBSERVE', 'ASSIST', 'AUTO')
 FLAGS = ('consent', 'community_replies', 'support_router', 'information', 'vision', 'scam_detection', 'allow_delete', 'allow_ban', 'semantic_memory')
 DELETE_FLAGS = ('delete_personal_data', 'delete_payment_data', 'delete_identity_documents')
+CHAT_DIALOGUE_FLAGS = ('dialogue_enabled', 'community_replies')
 SHARED_AGENT_FIELDS = (
-    'name', 'account_id', 'dialogue_alias', 'dialogue_persona', 'dialogue_enabled', 'community_replies',
+    'name', 'account_id', 'dialogue_alias', 'dialogue_persona', *CHAT_DIALOGUE_FLAGS,
     'image_generation_enabled', 'project_name', 'project_aliases', 'project_moderation_action',
-    'block_external_links', 'allowed_links', 'training_admin_username', 'support_contact',
+    'block_external_links', 'allowed_links', 'training_admin_username', 'support_contact', 'subscription_promo_code',
 )
 SETTING_FIELDS = {
     'settings': ('name', 'mode', 'account_id', 'chat_id', 'channel_id', 'consent', 'vision'),
-    'dialogue': ('dialogue_enabled', 'dialogue_alias', 'dialogue_persona', 'community_replies', 'image_generation_enabled'),
+    'dialogue': (*CHAT_DIALOGUE_FLAGS, 'dialogue_alias', 'dialogue_persona', 'image_generation_enabled'),
     'moderation': ('allow_delete', 'allow_ban', 'scam_detection', *DELETE_FLAGS, 'block_external_links', 'allowed_links',
                    'training_admin_username', 'project_name', 'project_aliases', 'project_moderation_action',
-                   'allowed_sender_usernames'),
+                   'allowed_sender_usernames', 'subscription_promo_code'),
     'advanced': ('fallback_language', 'language_profile', 'custom_language', 'language_instructions', 'glossary',
                  'information', 'semantic_memory', 'reply_confidence', 'moderation_confidence',
                  'vision_confidence', 'ban_confidence', 'chat_cooldown', 'user_cooldown', 'intent_cooldown', 'fact_max_age_hours'),
@@ -104,11 +105,17 @@ def locale_fields(agent, data, language, mode, support_router):
 
 
 def settings(agent, data, *, section=None):
+    dialogue_override = False
     if agent.shared_agent_id:
         shared = db.session.get(AIAgent, agent.shared_agent_id)
+        dialogue_override = (data.get('dialogue_override') == 'on' if section == 'dialogue'
+                             else agent.dialogue_override)
         data = dict(data)
         for key in SHARED_AGENT_FIELDS:
-            value = getattr(shared, key)
+            if dialogue_override and key in CHAT_DIALOGUE_FLAGS and section == 'dialogue':
+                continue
+            source = agent if dialogue_override and key in CHAT_DIALOGUE_FLAGS else shared
+            value = getattr(source, key)
             data[key] = ('on' if value else '') if isinstance(value, bool) else str(value or '')
     name, mode = data.get('name', '').strip(), data.get('mode', '')
     if not name or len(name) > 100 or mode not in MODES:
@@ -142,6 +149,9 @@ def settings(agent, data, *, section=None):
     project_aliases = data.get('project_aliases', agent.project_aliases or '')
     aliases = list(dict.fromkeys(line.strip() for line in project_aliases.splitlines() if line.strip()))
     project_action = data.get('project_moderation_action', agent.project_moderation_action or 'OFF')
+    promo_code = data.get('subscription_promo_code', agent.subscription_promo_code or '').strip()
+    if promo_code and not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', promo_code):
+        raise ValueError('Промокод за подписку может содержать до 64 латинских букв, цифр, дефисов и подчёркиваний')
     if len(project_name) > 100 or len(project_aliases) > 1000 or len(aliases) > 20 or any(len(alias) > 100 for alias in aliases):
         raise ValueError('Название проекта до 100 символов. Можно указать до 20 вариантов названия, всего до 1000 символов')
     if project_action not in PROJECT_MODERATION_ACTIONS:
@@ -198,7 +208,9 @@ def settings(agent, data, *, section=None):
     if training_admin != agent.training_admin_username:
         agent.training_admin_username, agent.training_admin_id = training_admin, None
     agent.project_name, agent.project_aliases, agent.project_moderation_action = project_name, '\n'.join(aliases), project_action
+    agent.subscription_promo_code = promo_code
     agent.dialogue_enabled, agent.dialogue_alias, agent.dialogue_persona = dialogue_enabled, alias, persona
+    agent.dialogue_override = dialogue_override
     agent.image_generation_enabled = image_generation
     for key, value in locale.items():
         setattr(agent, key, value)
@@ -225,6 +237,8 @@ def section_settings(agent, section):
             elif value is not None:
                 data[key] = str(value)
     data['support_router'] = 'on' if agent.support_router else ''
+    if section == 'dialogue':
+        data['dialogue_override'] = form.get('dialogue_override')
     if section == 'settings':
         data['auto_confirm'] = form.get('auto_confirm')
     return data
@@ -235,7 +249,8 @@ def sync_linked_chats(agent):
         return
     shared = {key: getattr(agent, key) for key in SHARED_AGENT_FIELDS}
     for chat in AIAgent.query.filter_by(shared_agent_id=agent.id).all():
-        updates = {key: value for key, value in shared.items() if getattr(chat, key) != value}
+        updates = {key: value for key, value in shared.items() if getattr(chat, key) != value
+                   and (not chat.dialogue_override or key not in CHAT_DIALOGUE_FLAGS)}
         if not updates:
             continue
         if AIDecision.query.filter_by(agent_id=chat.id, state='RUNNING').first():

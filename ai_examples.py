@@ -9,8 +9,8 @@ from ai_engine import (ACTIONS, CLASSIFICATIONS, INTENTS, LANGUAGES, AnalysisErr
                        analysis_resources, analyze, encoded_image, failure_message, redact)
 from ai_knowledge import verified_facts
 from ai_locales import has_language_hint, locale_payload
-from ai_moderation import moderation_rules, project_payload, rule_payload
-from models import AIAgent, AIDecision, AIExample, AIModerationRule, AIReplayRun, db
+from ai_moderation import moderation_rules, project_payload, rule_payload, test_rule_for_agent
+from models import AIAgent, AIDecision, AIExample, AIReplayRun, db
 
 EXPECTED_VALUES = dict(language=LANGUAGES, intent=INTENTS, classification=CLASSIFICATIONS,
                        action=ACTIONS, policy_state=('READY', 'REVIEW', 'IGNORED'))
@@ -86,13 +86,13 @@ def replay_snapshot(app, agent, example):
     project = project_payload(agent, SimpleNamespace(raw_text=example.text))
     agent_values = {column.name: getattr(agent, column.name) for column in AIAgent.__table__.columns}
     facts = verified_facts(agent)
-    rules = moderation_rules(agent.id)
+    rules = moderation_rules(agent.id, example.text)
     if example.test_rule_id is not None:
-        rule = AIModerationRule.query.filter_by(agent_id=agent.id, id=example.test_rule_id).first()
+        rule = test_rule_for_agent(agent, example.test_rule_id)
         if rule is None:
             raise ValueError('Правило этого теста удалено. Создайте новый пример')
         if not rule.enabled:
-            rules.append(rule_payload(rule))
+            rules.append(rule_payload(rule, example.text))
     version = hashlib.sha256(json.dumps(dict(instructions=instructions, slang=slang, locale=locale, dialogue=dialogue,
                                           project=project, rules=rules), sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     hint = has_language_hint(example.text)
