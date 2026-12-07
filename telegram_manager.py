@@ -82,7 +82,7 @@ class TelegramManager:
         self._refresh_trigger_modes()
         self.scheduler.add_job(
             self.assistant().process_queue, 'interval', seconds=5,
-            id='process_ai_analysis_queue', max_instances=1, coalesce=True,
+            id='process_ai_analysis_queue', max_instances=1, coalesce=True, kwargs={'wait': False},
         )
 
         # 每分钟重新加载Задача по расписанию（捕获 Web 端新增的任务）

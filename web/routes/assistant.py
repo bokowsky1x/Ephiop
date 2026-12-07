@@ -9,7 +9,7 @@ from sqlalchemy.exc import IntegrityError
 from ai_assistant import PROTECTED_SENDER_ROLES
 from ai_engine import redact
 from ai_examples import invalidate_decisions
-from ai_locales import LANGUAGE_LABELS, NOTICE_LANGUAGES, parse_glossary, valid_contact
+from ai_locales import LANGUAGE_LABELS, parse_glossary, valid_contact
 from ai_moderation import MODERATION_PRESETS, PROJECT_MODERATION_ACTIONS
 from ai_health import checks, telegram_checks
 from ai_knowledge import STATUSES, archive, import_site, ingest, source_url_allowed, telegram_source
@@ -82,7 +82,7 @@ def index():
                            connected_ids=current_app.telegram_manager.connected_accounts if current_app.telegram_manager else [])
 
 
-def locale_fields(agent, data, language, mode, support_router):
+def locale_fields(agent, data, language):
     locale = {}
     for key, limit in (('language_profile', 20), ('custom_language', 80), ('language_instructions', 1500),
                        ('glossary', 4000), ('support_contact', 200), ('support_text', 500), ('privacy_text', 300),
@@ -105,9 +105,6 @@ def locale_fields(agent, data, language, mode, support_router):
         locale['support_contact'] = ''
     if len((locale['privacy_text'] + locale['support_text'] + locale['support_contact']).encode('utf-16-le')) // 2 > 750:
         raise ValueError('Предупреждение, ответ поддержки и контакт: не больше 750 символов вместе')
-    if mode != 'OFF' and not agent.inherit_project_settings and language not in NOTICE_LANGUAGES and (
-            not locale['privacy_text'] or (support_router and not locale['support_text'])):
-        raise ValueError('Для этого языка задайте проверенные тексты предупреждения и поддержки')
     return locale
 
 
@@ -177,10 +174,10 @@ def settings(agent, data, *, section=None):
         raise ValueError('Имя для обращения: до 40 символов, только буквы, цифры, пробелы и дефисы')
     if len(persona) > 600:
         raise ValueError('Характер агента: не больше 600 символов')
-    language = data.get('fallback_language', agent.fallback_language or 'AMHARIC')
+    language = data.get('fallback_language', agent.fallback_language or 'ENGLISH')
     if language not in LANGUAGE_LABELS:
         raise ValueError('Выберите язык ответов без подписи')
-    locale = locale_fields(agent, data, language, mode, flags['support_router'])
+    locale = locale_fields(agent, data, language)
     if agent.shared_agent_id:
         locale['support_contact'] = shared.support_contact
     if mode == 'AUTO' and section in (None, 'settings') and data.get('auto_confirm') != 'on':
@@ -448,7 +445,7 @@ def save_support(agent_id):
         form = {key: request.form[key] for key in fields if key in request.form}
         if agent.shared_agent_id:
             form['support_contact'] = db.session.get(AIAgent, agent.shared_agent_id).support_contact
-        locale = locale_fields(agent, form, agent.fallback_language, agent.mode, enabled)
+        locale = locale_fields(agent, form, agent.fallback_language)
         updates = {key: locale[key] for key in fields} | {'support_router': enabled}
         if any(getattr(agent, key) != value for key, value in updates.items()):
             for key, value in updates.items():

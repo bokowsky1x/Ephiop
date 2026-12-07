@@ -6,7 +6,6 @@ from sqlalchemy.orm import load_only
 
 from ai_engine import AnalysisError, analysis_resources
 from models import AIDecision, AIExample
-from ai_locales import LANGUAGE_LABELS, NOTICE_LANGUAGES
 from ai_moderation import moderation_rules
 from ai_queue import queue_status
 
@@ -42,11 +41,8 @@ def checks(app, agent, telegram=None):
         rows.append(check_row('resources', 'Файлы анализа', 'error', str(exc)))
     rows.append(check_row('vision', 'Изображения', 'ok' if agent.vision else 'warning',
                           'Анализ разрешён' if agent.vision else 'Vision выключен: изображения отправляются на ручную проверку'))
-    templates_ready = agent.fallback_language in NOTICE_LANGUAGES or bool(agent.privacy_text and (agent.support_text or not agent.support_router))
-    rows.append(check_row('language', 'Язык и регион', 'ok' if templates_ready else 'warning',
-        f'{LANGUAGE_LABELS.get(agent.fallback_language, agent.fallback_language)}; профиль: {agent.language_profile}. ' +
-        ('Агент при необходимости переводит шаблоны на язык автора.' if templates_ready else
-         'Задайте проверенные тексты предупреждения и поддержки на выбранном языке.')))
+    rows.append(check_row('language', 'Язык и регион', 'ok',
+        f'Автоматически по сообщению. Профиль региональной лексики: {agent.language_profile}.'))
     rows.append(check_row('support_contact', 'Контакт поддержки', 'ok' if agent.support_contact else 'warning',
                           agent.support_contact or 'Не задан: ответы не содержат email или ссылки поддержки'))
     categories = [label for flag, label in (

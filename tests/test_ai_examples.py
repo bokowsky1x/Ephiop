@@ -53,7 +53,7 @@ class ExampleTests(unittest.TestCase):
         token = token or self.token(example)
         values = self.target_data(example, confirm_ai='on', request_token=token, **kwargs)
         fake = AsyncMock(return_value=result or helpers.decision_result(language='RUSSIAN', reply='Привет!'))
-        with patch('ai_engine.ask', fake):
+        with patch('ai_engine.ask', fake), patch('ai_engine.verify_proposed_action', new=AsyncMock()):
             response = self.client.post(f'/assistant/{self.agent.id}/examples/{example.id}/run', data=values)
         db.session.expire_all()
         return response, fake
@@ -61,7 +61,7 @@ class ExampleTests(unittest.TestCase):
     def test_new_ui_defaults_are_general_without_betjam_contact(self):
         page = self.client.get('/assistant/').get_data(as_text=True)
         self.assertIn('value="general" selected', page)
-        self.assertIn('value="ENGLISH" selected', page)
+        self.assertNotIn('name="fallback_language"', page)
         self.assertNotIn('support@betjam.com', page)
 
     def test_russian_settings_glossary_and_support_are_saved(self):
@@ -81,8 +81,8 @@ class ExampleTests(unittest.TestCase):
         db.session.expire_all()
         self.assertEqual(self.agent.support_contact, '')
 
-    def test_custom_language_requires_name_and_verified_notices(self):
-        self.client.post(f'/assistant/{self.agent.id}', data=self.form(fallback_language='CUSTOM', custom_language='Swahili'))
+    def test_legacy_custom_language_requires_name_and_can_use_translated_builtin_notices(self):
+        self.client.post(f'/assistant/{self.agent.id}', data=self.form(fallback_language='CUSTOM'))
         db.session.expire_all()
         self.assertEqual(self.agent.mode, 'OFF')
         self.client.post(f'/assistant/{self.agent.id}', data=self.form(fallback_language='CUSTOM', custom_language='Swahili',

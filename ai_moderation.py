@@ -1,7 +1,7 @@
 import re
 
 from ai_engine import redact
-from ai_links import TELEGRAM_HOSTS, link_allowed, message_links, target, telegram_channel
+from ai_links import TELEGRAM_HOSTS, link_allowed, message_links, payment_receipt_reference, target, telegram_channel
 from models import AIAgent, AIExample, AIModerationRule, db
 
 
@@ -154,7 +154,7 @@ def project_payload(agent, message):
             continue
         channel = telegram_channel(path) if domain in TELEGRAM_HOSTS else ''
         destination = f't.me/{channel}' if channel else domain
-        destinations[destination] = link_allowed(url, allowed)
+        destinations[destination] = bool(payment_receipt_reference(url)) or link_allowed(url, allowed)
         if len(destinations) >= 20:
             break
     return dict(project=dict(name=agent.project_name, aliases=(agent.project_aliases or '').splitlines(),

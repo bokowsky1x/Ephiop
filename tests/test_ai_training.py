@@ -339,7 +339,7 @@ class TrainingTests(unittest.TestCase):
             knowledge_revision=0, prompt_version=snapshot['version'], model='mock')
         db.session.add(run)
         db.session.commit()
-        with patch('ai_engine.ask', new=AsyncMock(return_value=self.violation(rule))):
+        with patch('ai_engine.ask', new=AsyncMock(side_effect=[self.violation(rule), {'verdict': 'PASS'}])):
             asyncio.run(evaluate_replay(self.app, run.id, run.created_at.isoformat(), snapshot))
         self.assertEqual(run.state, 'PASS')
         self.assertTrue(run.outcome['would_execute'])

@@ -12,23 +12,46 @@ from telethon.utils import get_peer_id
 
 from ai_dialogue import (DIALOGUE_PAUSE_SECONDS, SOCIAL_INTENTS, current_username, dialogue_history,
                          dialogue_payload, is_address_ping, is_addressed, is_social_dialogue, ping_result)
-from ai_engine import SUPPORT_INTENTS, AnalysisError, analyze, failure_message, fingerprint, image_content, redact, translate_reply
+from ai_engine import (INFO_INTENTS, SCAM_INTENTS, SUPPORT_INTENTS, AnalysisError, analyze, failure_message, fingerprint, image_content, redact,
+                       redact_message_text, short_promo_result, translate_reply)
 from ai_images import generate_picture, image_notice, image_prompt, reserve_image
 from ai_knowledge import ingest, telegram_source, verified_facts, archive
-from ai_links import has_blocked_link
-from ai_locales import LANGUAGE_LABELS, NOTICE_LANGUAGES, custom_notice, has_language_hint, locale_payload
+from ai_links import has_blocked_link, has_payment_receipt_link, message_links
+from ai_locales import (LANGUAGE_LABELS, LANGUAGE_SCRIPTS, NOTICE_LANGUAGES, custom_notice, has_language_hint,
+                        locale_payload, matches_language_script, resolve_message_language)
 from ai_moderation import matched_rules, moderation_rules, project_payload, remember_chat_spam, spam_learning_sample
-from ai_queue import (MAX_AGE, MAX_ATTEMPTS, MAX_IMAGES, collect_message, intake_images, intake_members,
+from ai_queue import (MAX_ACTIVE_CHATS, MAX_AGE, MAX_ATTEMPTS, MAX_IMAGES, collect_message, intake_images, intake_members,
                       intake_reply_claimed, read_intake_members, retry_delay, split_intake)
 from models import Account, AIAgent, AIDecision, AIFact, AIMessage, AIUserContext, db, project_settings_owner
 
-INFO_INTENTS = {'INFORMATION', 'POST_DISCUSSION', 'PROMO_INFO_REQUEST', 'BONUS_INFO_REQUEST',
-                'FREE_SPIN_INFO_REQUEST', 'WAGERING_INFO_REQUEST', 'PROMO_CODE_INFO', 'CONTEST_INFO_REQUEST', 'RESULT_INFO_REQUEST'}
-SCAM_INTENTS = {'SCAM', 'FAKE_AGENT', 'FAKE_SUPPORT'}
 SUPPORT_TEMPLATES = {
     'MANAGER_VERIFICATION': 'manager_verification_text',
     'BONUS_HELP': 'bonus_help_text',
     'SUBSCRIPTION_PROMO_CODE': 'subscription_promo_code',
+}
+DEFAULT_SUPPORT_SCENARIOS = {
+    'MANAGER_VERIFICATION': {
+        'RUSSIAN': 'По переписке в личных сообщениях нельзя подтвердить личность менеджера. Проверьте контакт через официальную поддержку. Никому не отправляйте пароли, коды или деньги по просьбе из личных сообщений.',
+        'ENGLISH': 'A private conversation cannot confirm a manager’s identity. Verify the contact through official support. Never send passwords, codes or money in response to a private message.',
+    },
+    'BONUS_HELP': {
+        'RUSSIAN': 'Условия конкретного бонуса указаны в правилах акции. Чтобы проверить статус или прогресс бонуса, обратитесь в официальную поддержку.',
+        'ENGLISH': 'The promotion rules explain the terms of the specific bonus. To check its status or progress, contact official support.',
+    },
+}
+SUBSCRIPTION_PROMO_REPLIES = {
+    'RUSSIAN': (
+        'Если вы ещё не использовали промокод за подписку, вот он: {code}. '
+        'Следите за нашими постами в основном Telegram-канале. Каждую неделю там публикуются новые промокоды.'
+    ),
+    'ENGLISH': (
+        'If you haven’t used your subscription promo code yet, here it is: {code}. '
+        'Follow our posts in the main Telegram channel. New promo codes are published there every week.'
+    ),
+    'PORTUGUESE': (
+        'Se você ainda não usou o código promocional por seguir o canal, aqui está: {code}. '
+        'Acompanhe as publicações no nosso canal principal do Telegram. Toda semana publicamos novos códigos promocionais.'
+    ),
 }
 PROMO_SPINS_WAGERING_REPLY = {
     'RUSSIAN': (
@@ -116,12 +139,11 @@ def privacy_warning(language, payment=False, support=True, agent=None):
 
 def notice_source_language(agent, language, *template_fields):
     owner = project_settings_owner(agent)
-    if owner is not agent:
-        if any(getattr(owner, field) for field in template_fields):
-            return owner.fallback_language
-        if language not in NOTICE_LANGUAGES:
-            return owner.fallback_language if owner.fallback_language in NOTICE_LANGUAGES else 'ENGLISH'
-    return language if language in NOTICE_LANGUAGES else agent.fallback_language
+    if any(getattr(owner, field) for field in template_fields):
+        return owner.fallback_language
+    if language in NOTICE_LANGUAGES:
+        return language
+    return owner.fallback_language if owner.fallback_language in NOTICE_LANGUAGES else 'ENGLISH'
 
 
 def warning_language(agent, language, classification):
@@ -130,11 +152,15 @@ def warning_language(agent, language, classification):
 
 
 def reply_source_language(agent, decision):
-    if decision.intent in ('SUBSCRIPTION_PROMO_CODE', 'PROMO_SPINS_WAGERING'):
+    if decision.intent == 'SUBSCRIPTION_PROMO_CODE':
+        return decision.language if decision.language in SUBSCRIPTION_PROMO_REPLIES else 'ENGLISH'
+    if decision.intent == 'PROMO_SPINS_WAGERING':
         return 'RUSSIAN' if decision.language == 'RUSSIAN' else 'ENGLISH'
     if decision.model == 'Прямое обращение' and decision.language not in NOTICE_LANGUAGES:
         return 'ENGLISH'
     if decision.intent in SUPPORT_TEMPLATES:
+        if decision.intent in DEFAULT_SUPPORT_SCENARIOS and not getattr(agent, SUPPORT_TEMPLATES[decision.intent]):
+            return 'RUSSIAN' if decision.language == 'RUSSIAN' else 'ENGLISH'
         return project_settings_owner(agent).fallback_language
     if decision.classification in SENSITIVE:
         return warning_language(agent, decision.language, decision.classification)
@@ -157,6 +183,8 @@ def policy(agent, decision, facts, rules=None):
                 not agent.allow_delete or not getattr(agent, DELETE_FLAGS[decision.classification])
                 or (getattr(decision, 'payment_record', False) and decision.confidence < agent.vision_confidence)):
             decision.action = 'WARN'
+    if decision.action in ('REPLY', 'WARN') and decision.language not in LANGUAGE_LABELS:
+        return 'REVIEW', 'Язык текущего сообщения не удалось определить'
     template_field = SUPPORT_TEMPLATES.get(decision.intent)
     if template_field or decision.intent == 'PROMO_SPINS_WAGERING':
         decision.reply = ''
@@ -171,6 +199,12 @@ def policy(agent, decision, facts, rules=None):
                 return 'REVIEW', 'В настройках модерации не задан промокод за подписку'
             decision.reply = subscription_promo_reply(decision.reply, decision.language)
             return 'READY', 'Подготовлен ответ с актуальным промокодом'
+        if not decision.reply and agent.support_router and decision.intent in DEFAULT_SUPPORT_SCENARIOS:
+            language = 'RUSSIAN' if decision.language == 'RUSSIAN' else 'ENGLISH'
+            decision.reply = DEFAULT_SUPPORT_SCENARIOS[decision.intent][language]
+            if agent.support_contact:
+                decision.reply += ' ' + agent.support_contact
+            return 'READY', 'Подготовлен стандартный ответ поддержки'
         if not decision.reply:
             return 'REVIEW', 'Задайте шаблон для этого сценария в настройках поддержки'
         return 'READY', 'Подготовлен ответ из шаблона поддержки'
@@ -237,11 +271,8 @@ def policy(agent, decision, facts, rules=None):
 
 
 def subscription_promo_reply(code, language):
-    if language == 'RUSSIAN':
-        return (f'Если вы ещё не использовали промокод за подписку, вот он: {code}. '
-                'Следите за нашими постами в основном Telegram-канале. Каждую неделю там публикуются новые промокоды.')
-    return (f'If you haven’t used your subscription promo code yet, here it is: {code}. '
-            'Follow our posts in the main Telegram channel. New promo codes are published there every week.')
+    template = SUBSCRIPTION_PROMO_REPLIES.get(language, SUBSCRIPTION_PROMO_REPLIES['ENGLISH'])
+    return template.format(code=code)
 
 
 class AIAssistant:
@@ -249,12 +280,18 @@ class AIAssistant:
         self.manager = manager
         self.image_tasks = set()
         self.locks = defaultdict(asyncio.Lock)
+        self.queue_tasks = {}
+        self.last_queued_chat = 0
         self.analysis_times = defaultdict(deque)
         self.reply_translations = {}
 
-    async def localize_reply(self, agent, source, source_language, target_language, *, shared_template=False):
-        if source_language == target_language and (target_language != 'CUSTOM' or not shared_template or
-                project_settings_owner(agent).custom_language == agent.custom_language):
+    async def localize_reply(self, agent, source, source_language, target_language, *,
+                             shared_template=False, configured_scenario=False):
+        same_script = matches_language_script(source, target_language)
+        ambiguous_template = configured_scenario and LANGUAGE_SCRIPTS.get(target_language) in (None, 'LATIN')
+        if source_language == target_language and not ambiguous_template and (
+                not shared_template or (same_script and (target_language != 'CUSTOM' or
+                    project_settings_owner(agent).custom_language == agent.custom_language))):
             return source
         target = agent.custom_language if target_language == 'CUSTOM' else LANGUAGE_LABELS.get(target_language)
         if not target:
@@ -262,6 +299,8 @@ class AIAssistant:
         key = (source, target)
         if key not in self.reply_translations:
             translated = await translate_reply(self.manager.app, source, target)
+            if not matches_language_script(translated, target_language):
+                raise AnalysisError('Перевод шаблона вернулся на другом языке')
             if len(self.reply_translations) >= 128:
                 self.reply_translations.pop(next(iter(self.reply_translations)))
             self.reply_translations[key] = translated
@@ -433,7 +472,7 @@ class AIAssistant:
         last_edit = previous.with_entities(db.func.max(AIDecision.telegram_edit_at)).scalar()
         if last_edit is not None and (edited_at is None or edited_at < last_edit):
             return
-        text = redact(getattr(message, 'raw_text', None) or getattr(message, 'text', ''), 4000)
+        text = '[PRIVATE MESSAGE]' if has_payment_receipt_link(message) else redact_message_text(message)
         has_image = bool(getattr(message, 'photo', None) or (
             getattr(message, 'document', None) and (message.document.mime_type or '').startswith('image/')))
         user_id = str(getattr(event, 'sender_id', '') or '')
@@ -464,22 +503,48 @@ class AIAssistant:
         db.session.commit()
         return decision
 
-    async def process_queue(self):
+    async def process_queue(self, *, wait=True):
+        self.queue_tasks = {agent_id: task for agent_id, task in self.queue_tasks.items() if not task.done()}
+        active_chats = set(self.queue_tasks)
+        locked_chats = {agent_id for agent_id, lock in self.locks.items() if lock.locked()}
+        busy_chats = active_chats | locked_chats
         with self.manager.app.app_context():
             now = datetime.utcnow()
-            AIDecision.query.filter_by(state='QUEUED').filter(AIDecision.created_at < now - MAX_AGE).update(
-                {'state': 'STALE', 'result': 'Ожидание превысило 10 минут; старое сообщение не обрабатывается автоматически'}, synchronize_session=False)
-            AIDecision.query.filter_by(state='ANALYZING').filter(AIDecision.analysis_started_at < now - timedelta(minutes=3)).update(
-                {'state': 'QUEUED', 'next_analysis_at': now, 'result': 'Анализ не завершился вовремя; ожидает повторной проверки сообщения'}, synchronize_session=False)
+            expired = AIDecision.query.filter_by(state='QUEUED').filter(AIDecision.created_at < now - MAX_AGE)
+            if expired.first():
+                expired.update({'state': 'STALE', 'result': 'Ожидание превысило 10 минут; старое сообщение не обрабатывается автоматически'},
+                               synchronize_session=False)
+            stalled = AIDecision.query.filter_by(state='ANALYZING').filter(
+                AIDecision.analysis_started_at < now - timedelta(minutes=3), AIDecision.agent_id.not_in(busy_chats))
+            if stalled.first():
+                stalled.update({'state': 'QUEUED', 'next_analysis_at': now,
+                                'result': 'Анализ не завершился вовремя; ожидает повторной проверки сообщения'}, synchronize_session=False)
             db.session.commit()
+            free_slots = MAX_ACTIVE_CHATS - len(active_chats)
+            if free_slots <= 0:
+                return
+            # One turn per ready chat, then wrap around. Old backlog in one chat
+            # cannot take the turn of another chat with ready work.
             candidates = db.session.query(AIDecision.agent_id).filter(
-                AIDecision.state == 'QUEUED', AIDecision.next_analysis_at <= now).group_by(
-                    AIDecision.agent_id).order_by(db.func.min(AIDecision.next_analysis_at)).all()
-        available = [value for (value,) in candidates if not self.locks[value].locked()][:4]
-        results = await asyncio.gather(*(self._drain_agent(value) for value in available), return_exceptions=True)
-        for result in results:
-            if isinstance(result, BaseException):
-                logger.warning('AI queue failure: error_type=%s', type(result).__name__)
+                AIDecision.state == 'QUEUED', AIDecision.next_analysis_at <= now,
+                AIDecision.agent_id.not_in(busy_chats)).group_by(AIDecision.agent_id).order_by(
+                    (AIDecision.agent_id > self.last_queued_chat).desc(), AIDecision.agent_id).limit(free_slots).all()
+        started = []
+        for (agent_id,) in candidates:
+            task = asyncio.create_task(self._run_queue_task(agent_id))
+            self.queue_tasks[agent_id] = task
+            self.last_queued_chat = agent_id
+            started.append(task)
+        if wait:
+            await asyncio.gather(*started, return_exceptions=True)
+
+    async def _run_queue_task(self, agent_id):
+        try:
+            await self._drain_agent(agent_id)
+        except Exception as exc:
+            logger.warning('AI queue failure: error_type=%s', type(exc).__name__)
+        finally:
+            self.queue_tasks.pop(agent_id, None)
 
     async def _drain_agent(self, agent_id):
         async with self.locks[agent_id]:
@@ -562,7 +627,7 @@ class AIAssistant:
                     return await client.get_messages(int(agent.chat_id), ids=message.reply_to_msg_id)
                 event = SimpleNamespace(message=message, get_reply_message=get_reply)
             message = event.message
-            text = redact(getattr(message, 'raw_text', None) or getattr(message, 'text', ''), 4000)
+            text = redact_message_text(message)
             has_image, user_id = decision.has_image, decision.user_id
             record = AIMessage.query.filter_by(agent_id=agent.id, message_id=message.id).first()
             if not record or record.fingerprint != decision.fingerprint:
@@ -584,13 +649,13 @@ class AIAssistant:
                     split_intake(decision, members)
                     return
                 parts = sorted([message, *extra], key=lambda part: part.id)
-                text = '\n'.join(redact(getattr(part, 'raw_text', None) or getattr(part, 'text', ''), 4000)
-                                 for part in parts).strip()
+                text = '\n'.join(redact_message_text(part) for part in parts).strip()
                 if len(text) > 4000:
                     split_intake(decision, members)
                     return
                 has_image = bool(image_count)
             blocked_link = has_blocked_link(agent, message)
+            receipt_link = any(has_payment_receipt_link(part) for part in parts) and not blocked_link
             sender_role = await self.sender_role(client, int(agent.chat_id), message, user_id, agent.allowed_sender_usernames)
             db.session.expire_all()
             if decision.state != 'ANALYZING' or decision.analysis_started_at != started:
@@ -632,7 +697,7 @@ class AIAssistant:
                 stage = 'Чтение сообщения, на которое ответили'
                 replied = await asyncio.wait_for(event.get_reply_message(), 10)
                 if replied:
-                    reply = dict(text=redact(getattr(replied, 'raw_text', None) or getattr(replied, 'text', ''), 3000),
+                    reply = dict(text=redact_message_text(replied, 3000),
                                  message_id=replied.id, is_ai=bool(getattr(replied, 'out', False)))
             db.session.expire_all()
             if decision.state != 'ANALYZING' or decision.analysis_started_at != started:
@@ -653,13 +718,17 @@ class AIAssistant:
             known_languages = set(LANGUAGE_LABELS)
             preferred_language = memory.language if memory and memory.language in known_languages else agent.fallback_language
             language_hint = has_language_hint(text)
-            standalone = (not members and addressed and not has_image and not getattr(message, 'reply_to_msg_id', None)
-                          and is_address_ping(agent, text, username))
+            promo = short_promo_result(text, preferred_language) if not has_image else None
+            if promo and any(getattr(part, 'fwd_from', None) or message_links(part) for part in parts):
+                promo = None
+            ping = (not members and addressed and not has_image and not getattr(message, 'reply_to_msg_id', None)
+                    and is_address_ping(agent, text, username))
+            handled_locally = promo is not None or ping
             part_ids = [part.id for part in parts]
             selected = None
-            if standalone:
+            if handled_locally:
                 window.pop()
-                result = ping_result(preferred_language)
+                result = promo or ping_result(preferred_language)
             else:
                 history = AIMessage.query.filter_by(agent_id=agent.id).filter(AIMessage.message_id.not_in(part_ids)).order_by(AIMessage.created_at.desc()).limit(20).all()
                 user_history = AIMessage.query.filter_by(agent_id=agent.id, user_id=user_id, is_ai=False).filter(AIMessage.message_id.not_in(part_ids)).order_by(AIMessage.created_at.desc()).limit(5).all()
@@ -677,17 +746,18 @@ class AIAssistant:
                 rules = moderation_rules(agent.id, text)
                 result = await asyncio.wait_for(analyze(self.manager.app, dict(message=text, reply_to=reply,
                     **({'message_part_count': len(parts)} if members else {}),
+                    **({'has_payment_receipt_link': True} if receipt_link else {}),
                     message_edited=decision.telegram_edit_at is not None,
                     sender_role=sender_role,
                     **project_payload(agent, message),
-                    preferred_language=preferred_language, has_user_language_hint=language_hint,
+                    preferred_language='UNKNOWN' if language_hint else preferred_language, has_user_language_hint=language_hint,
                     **locale_payload(agent), **dialogue, image_requested=image_requested,
                     approved_examples=selected['examples'],
                     moderation_rules=rules,
                     permissions=dict(allow_delete=agent.allow_delete, allow_ban=agent.allow_ban, support_router=agent.support_router),
                     recent_messages=[dict(text=row.text, is_ai=row.is_ai) for row in reversed(history)],
                     user_history=[row.text for row in reversed(user_history)], verified_facts=facts,
-                    now=datetime.utcnow().isoformat()), image), 90)
+                    now=datetime.utcnow().isoformat()), image), 120)
             db.session.expire_all()
             if decision.state != 'ANALYZING' or decision.analysis_started_at != started:
                 return
@@ -700,11 +770,10 @@ class AIAssistant:
             if selected is not None:
                 decision.memory_method, decision.memory_example_ids = selected['method'], selected['ids']
             else:
-                decision.model = 'Прямое обращение'
+                decision.model = 'Запрос промокода' if promo else 'Прямое обращение'
             for key, value in result.items():
                 setattr(decision, key, value)
-            if decision.language in ('UNKNOWN', 'MIXED') or (has_image and not language_hint):
-                decision.language = preferred_language
+            decision.language = resolve_message_language(text, decision.language, preferred_language, has_image=has_image)
             stage = 'Проверка результата анализа'
             decision.reason = redact(decision.reason, 500)
             decision.state, decision.result = policy(agent, decision, verified_facts(agent), rules)
@@ -738,7 +807,7 @@ class AIAssistant:
                 if decision.classification in SENSITIVE:
                     AIMessage.query.filter_by(agent_id=agent.id).filter(AIMessage.message_id.in_(part_ids)).update(
                         {'text': '[PRIVATE MESSAGE]'}, synchronize_session='fetch')
-            if not standalone:
+            if not handled_locally:
                 agent.last_analysis_at, agent.last_error = datetime.utcnow(), ''
                 if decision.state != 'STALE' and language_hint and result['language'] in known_languages:
                     if memory is None:
@@ -819,6 +888,11 @@ class AIAssistant:
         if decision.payment_record:
             return None
         now = datetime.utcnow()
+        if decision.intent == 'SUBSCRIPTION_PROMO_CODE':
+            recent_promo = AIDecision.query.filter_by(agent_id=agent.id, user_id=decision.user_id,
+                intent=decision.intent, agent_revision=decision.agent_revision, state='SENT').filter(
+                AIDecision.completed_at >= now - timedelta(seconds=agent.user_cooldown)).first()
+            return 'Промокод уже отправлен этому участнику' if recent_promo else None
         if decision.intent == 'GREETING' and memory.greeted:
             return 'Приветствие уже отправлено'
         direct = is_social_dialogue(agent, decision)
@@ -910,8 +984,10 @@ class AIAssistant:
                 source = subscription_promo_reply('{PROMO_CODE}', source_language)
             shared_template = (decision.intent in SUPPORT_TEMPLATES or decision.intent in SUPPORT_INTENTS
                                or decision.classification in SENSITIVE)
+            configured_scenario = (decision.intent in DEFAULT_SUPPORT_SCENARIOS
+                                   and bool(getattr(agent, SUPPORT_TEMPLATES[decision.intent])))
             localized_reply = await self.localize_reply(agent, source, source_language, decision.language,
-                                                        shared_template=shared_template)
+                                                        shared_template=shared_template, configured_scenario=configured_scenario)
         current = await asyncio.wait_for(client.get_messages(int(agent.chat_id), ids=decision.message_id), 10)
         if not current or fingerprint(current) != decision.fingerprint or getattr(current, 'out', False):
             decision.state, decision.result = 'STALE', 'Сообщение изменено или удалено'

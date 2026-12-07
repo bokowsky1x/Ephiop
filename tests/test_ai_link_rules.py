@@ -52,6 +52,17 @@ class LinkRuleTests(unittest.TestCase):
         self.assertNotEqual(fingerprint(hidden), before)
         self.assertFalse(has_blocked_link(settings, hidden))
 
+    def test_receipt_link_exception_only_covers_the_provider_receipt_path(self):
+        settings = SimpleNamespace(block_external_links=True, allowed_links='')
+        receipt = 'https://transactioninfo.ethiotelecom.et/receipt/TESTREF001'
+        self.assertFalse(has_blocked_link(settings, helpers.message(text=receipt)))
+        for invalid in (
+                receipt + '?redirect=1', receipt.replace('https://', 'http://'),
+                receipt.replace('.et/receipt', '.et.evil.example/receipt'),
+                receipt.replace('/receipt/', '/somewhere/'), receipt + ' https://evil.example'):
+            with self.subTest(url=invalid):
+                self.assertTrue(has_blocked_link(settings, helpers.message(text=invalid)))
+
     def test_external_url_deletes_without_openai_or_image_analysis(self):
         self.setup_agent(mode='AUTO', allow_delete=True, block_external_links=True, vision=False)
         event = self.event(helpers.message(text='https://evil.example', photo=SimpleNamespace(id=14)))

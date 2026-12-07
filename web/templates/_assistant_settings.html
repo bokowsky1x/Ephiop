@@ -15,7 +15,7 @@
 {% if creating or tab == 'settings' %}
 <div class="row g-3">
   {% if agent and agent.shared_agent_id %}
-  <div class="col-12 small">Имя и аккаунт используются из <a href="{{ url_for('assistant.edit', agent_id=primary_agent.id, tab='settings') }}">подключения основного агента</a>. Язык этого чата меняется в <a href="{{ url_for('assistant.edit', agent_id=agent.id, tab='advanced') }}">дополнительных настройках</a>.</div>
+  <div class="col-12 small">Имя и аккаунт используются из <a href="{{ url_for('assistant.edit', agent_id=primary_agent.id, tab='settings') }}">подключения основного агента</a>.</div>
   {% else %}
   <div class="col-md-6"><label class="form-label" for="agent-name">Название</label><input id="agent-name" name="name" class="form-control" maxlength="100" value="{{ agent.name if agent else '' }}" required></div>
   <div class="col-md-6"><label class="form-label" for="agent-account">Аккаунт</label><select id="agent-account" name="account_id" class="form-select" required><option value="">Выберите аккаунт</option>{% for account in accounts %}<option value="{{ account.id }}" {{ 'selected' if agent and agent.account_id == account.id else '' }}>{{ account.name }} (#{{ account.id }})</option>{% endfor %}</select></div>
@@ -67,13 +67,12 @@
 {% endif %}
 {% if creating or tab == 'advanced' %}
 <div class="row g-3">
-  <div class="col-md-6"><label class="form-label" for="agent-language">Язык по умолчанию</label><select id="agent-language" name="fallback_language" class="form-select">{% for value, label in language_labels.items() %}<option value="{{ value }}" {{ 'selected' if (agent and agent.fallback_language == value) or (not agent and value == 'ENGLISH') else '' }}>{{ label }}</option>{% endfor %}</select></div>
-  <div class="col-md-6"><label class="form-label" for="agent-language-profile">Языковой профиль</label><select id="agent-language-profile" name="language_profile" class="form-select"><option value="general" {{ 'selected' if not agent or agent.language_profile == 'general' else '' }}>Общий</option><option value="ethiopia" {{ 'selected' if agent and agent.language_profile == 'ethiopia' else '' }}>Эфиопия</option></select></div>
+  <div class="col-12 small">Язык ответа определяется по сообщению участника.</div>
+  <div class="col-md-6"><label class="form-label" for="agent-language-profile">Профиль распознавания региональной лексики</label><select id="agent-language-profile" name="language_profile" class="form-select"><option value="general" {{ 'selected' if not agent or agent.language_profile == 'general' else '' }}>Общий</option><option value="ethiopia" {{ 'selected' if agent and agent.language_profile == 'ethiopia' else '' }}>Эфиопия</option></select></div>
 </div>
 <details class="mt-3">
   <summary class="fw-semibold">Стиль и словарь</summary>
   <div class="row g-3 mt-1">
-    <div class="col-md-6"><label class="form-label" for="agent-custom-language">Название другого языка / диалекта</label><input id="agent-custom-language" name="custom_language" maxlength="80" class="form-control" value="{{ agent.custom_language if agent else '' }}"></div>
     {% if creating %}
     <div class="col-md-6"><label class="form-label" for="agent-support-contact">Официальный контакт поддержки (email / HTTPS)</label><input id="agent-support-contact" name="support_contact" maxlength="200" class="form-control" value="{{ agent.support_contact if agent else '' }}"></div>
     {% endif %}

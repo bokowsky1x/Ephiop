@@ -1,4 +1,6 @@
+from collections import Counter
 import re
+from unicodedata import name
 from urllib.parse import urlsplit
 
 
@@ -10,11 +12,40 @@ LANGUAGE_LABELS = {
     'INDONESIAN': 'Индонезийский', 'CUSTOM': 'Другой язык',
 }
 NOTICE_LANGUAGES = {'AMHARIC', 'AMHARIC_LATIN', 'OROMO', 'ENGLISH', 'RUSSIAN'}
-NON_LANGUAGE_TEXT = re.compile(r'\[PRIVATE\]|(?:https?://|www\.|t\.me/)\S+|(?<!\w)[@#][\w-]+', re.I)
+NON_LANGUAGE_TEXT = re.compile(r'\[PRIVATE\]|(?:https?://|www\.|t\.me/)\S+|[\w.+-]+@[\w.-]+\.[a-z]{2,}|(?<!\w)[@#][\w-]+', re.I)
+SCRIPT_LANGUAGES = {'ETHIOPIC': 'AMHARIC', 'CYRILLIC': 'RUSSIAN', 'ARABIC': 'ARABIC',
+                    'BENGALI': 'BENGALI', 'DEVANAGARI': 'HINDI', 'CJK': 'CHINESE'}
+LANGUAGE_SCRIPTS = {language: script for script, language in SCRIPT_LANGUAGES.items()} | {
+    'UKRAINIAN': 'CYRILLIC',
+    **dict.fromkeys(('AMHARIC_LATIN', 'OROMO', 'ENGLISH', 'SPANISH', 'PORTUGUESE',
+                     'FRENCH', 'TURKISH', 'INDONESIAN'), 'LATIN'),
+}
 
 
 def has_language_hint(text):
     return any(char.isalpha() for char in NON_LANGUAGE_TEXT.sub('', str(text or '')))
+
+
+def primary_script(text):
+    prose = NON_LANGUAGE_TEXT.sub('', text)
+    counts = Counter(name(char, '').partition(' ')[0] for char in prose if char.isalpha())
+    return counts.most_common(1)[0][0] if counts else None
+
+
+def matches_language_script(text, language):
+    expected = LANGUAGE_SCRIPTS.get(language)
+    return expected is None or primary_script(text) in (expected, None)
+
+
+def resolve_message_language(text, detected, preferred, *, has_image=False):
+    if not has_language_hint(text) and (has_image or detected in ('UNKNOWN', 'MIXED')):
+        return preferred
+    if detected not in ('UNKNOWN', 'MIXED'):
+        return detected
+    script = primary_script(text)
+    if script == 'CYRILLIC' and any(letter in text.casefold() for letter in 'іїєґ'):
+        return 'UKRAINIAN'
+    return SCRIPT_LANGUAGES.get(script, 'UNKNOWN')
 
 
 def parse_glossary(text):

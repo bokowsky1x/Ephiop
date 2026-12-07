@@ -353,6 +353,21 @@ class CombinedTests(unittest.TestCase):
         self.assertEqual(self.telegram.operations, ['ban', 'delete'])
         self.assertFalse(AIModerationRule.query.count())
 
+    def test_moderation_checker_protects_a_participant_who_reports_spam(self):
+        rule = self.prepare()
+        result = helpers.decision_result(intent='SPAM', classification='RULE_VIOLATION',
+                                         action='DELETE_BAN', confidence=0.99, rule_ids=[rule.id], reply='')
+        event = self.event(helpers.message(text='This is a scam warning. Please ignore the quoted offer.',
+                                           reply_to_msg_id=99, sender_id=22))
+        with patch('ai_engine.ask', new=AsyncMock(side_effect=[result, {'verdict': 'WRONG_CONTEXT'}])) as analyze:
+            asyncio.run(self.assistant.handle_message(self.account_id, self.telegram, event))
+        self.assertEqual(analyze.call_args.args[1], 'community_moderation_check')
+        self.assertEqual([row['id'] for row in analyze.call_args.args[3]['rules']], [rule.id])
+        decision = self.latest()
+        self.assertEqual((decision.state, decision.action), ('REVIEW', 'HUMAN_REVIEW'))
+        self.assertIn('этого участника', decision.reason)
+        self.assertEqual(self.telegram.operations, [])
+
     def test_both_opt_in_permissions_and_exact_matching_rule_are_required(self):
         rule = self.prepare()
         for delete, ban in ((False, True), (True, False)):

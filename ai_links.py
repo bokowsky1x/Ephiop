@@ -8,6 +8,8 @@ TELEGRAM_HOSTS = frozenset(('t.me', 'telegram.me', 'telegram.dog'))
 HANDLE = re.compile(r'[a-z0-9_]{1,32}', re.I | re.ASCII)
 HOST = re.compile(r'(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', re.ASCII)
 LINK = re.compile(r'(?<![\w@./])(?:[a-z][a-z0-9+.-]*://|www\.|(?:t\.me|telegram\.me|telegram\.dog)/)[^\s<>\"\']+', re.I | re.ASCII)
+TELEBIRR_RECEIPT_HOST = 'transactioninfo.ethiotelecom.et'
+TELEBIRR_RECEIPT_PATH = re.compile(r'/receipt/([A-Z0-9]{8,20})/?', re.I | re.ASCII)
 
 
 def embedded_links(message):
@@ -96,8 +98,37 @@ def link_allowed(url, allowed):
     return domain in allowed or any(entry.startswith('*.') and domain.endswith(entry[1:]) for entry in allowed)
 
 
+def payment_receipt_reference(url):
+    try:
+        if not url.lower().startswith('https://'):
+            return None
+        domain, _, suffix = target(url)
+        if domain != TELEBIRR_RECEIPT_HOST or suffix:
+            return None
+        match = TELEBIRR_RECEIPT_PATH.fullmatch(urlsplit(url).path)
+        return match.group(1) if match else None
+    except (ValueError, UnicodeError):
+        return None
+
+
+def has_payment_receipt_link(message):
+    return any(payment_receipt_reference(url) for url in message_links(message))
+
+
+def redact_payment_receipt_links(message, text):
+    references = set()
+    for url in message_links(message):
+        reference = payment_receipt_reference(url)
+        if reference:
+            references.add(reference)
+            text = text.replace(url, '[PRIVATE]')
+    for reference in references:
+        text = re.sub(rf'(?<!\w){re.escape(reference)}(?!\w)', '[PRIVATE]', text, flags=re.I)
+    return text
+
+
 def has_blocked_link(agent, message):
     if not agent.block_external_links:
         return False
     allowed = set((agent.allowed_links or '').splitlines())
-    return any(not link_allowed(url, allowed) for url in message_links(message))
+    return any(not payment_receipt_reference(url) and not link_allowed(url, allowed) for url in message_links(message))

@@ -6,9 +6,11 @@ from types import SimpleNamespace
 
 from ai_dialogue import dialogue_payload
 from ai_engine import (ACTIONS, CLASSIFICATIONS, INTENTS, LANGUAGES, AnalysisError,
-                       analysis_resources, analyze, encoded_image, failure_message, redact)
+                       analysis_resources, analyze, encoded_image, failure_message, redact, redact_message_text,
+                       short_promo_result)
 from ai_knowledge import verified_facts
-from ai_locales import has_language_hint, locale_payload
+from ai_links import has_blocked_link, has_payment_receipt_link
+from ai_locales import has_language_hint, locale_payload, resolve_message_language
 from ai_moderation import moderation_rules, project_payload, rule_payload, test_rule_for_agent
 from models import AIAgent, AIDecision, AIExample, AIReplayRun, db, project_settings_owner
 
@@ -83,7 +85,8 @@ def replay_snapshot(app, agent, example):
     instructions, slang = analysis_resources(agent.language_profile)
     locale = locale_payload(agent)
     dialogue = dialogue_payload(agent, example.addressed_to_agent)
-    project = project_payload(agent, SimpleNamespace(raw_text=example.text))
+    message = SimpleNamespace(raw_text=example.text)
+    project = project_payload(agent, message)
     agent_values = {column.name: getattr(agent, column.name) for column in AIAgent.__table__.columns}
     facts = verified_facts(agent)
     rules = moderation_rules(agent.id, example.text)
@@ -95,16 +98,20 @@ def replay_snapshot(app, agent, example):
             rules.append(rule_payload(rule, example.text))
     version = hashlib.sha256(json.dumps(dict(instructions=instructions, slang=slang, locale=locale, dialogue=dialogue,
                                           project=project, rules=rules), sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-    hint = has_language_hint(example.text)
-    payload = dict(message=example.text,
-                   reply_to=dict(text=example.reply_context, is_ai=False) if example.reply_context else None,
-                   preferred_language=agent.fallback_language, has_user_language_hint=hint,
+    text = redact_message_text(message)
+    hint = has_language_hint(text)
+    payload = dict(message=text,
+                   reply_to=dict(text=redact_message_text(SimpleNamespace(raw_text=example.reply_context)),
+                                 is_ai=False) if example.reply_context else None,
+                   preferred_language='UNKNOWN' if hint else agent.fallback_language, has_user_language_hint=hint,
                    permissions=dict(allow_delete=agent.allow_delete, allow_ban=agent.allow_ban, support_router=agent.support_router),
                    recent_messages=[], user_history=[], verified_facts=facts, now=datetime.utcnow().isoformat(),
                    **locale, **dialogue, **project, moderation_rules=rules,
                    approved_examples=approved_examples(agent.id, exclude_id=example.id, message=example.text))
+    if has_payment_receipt_link(message) and not has_blocked_link(agent, message):
+        payload['has_payment_receipt_link'] = True
     return dict(agent=agent_values, payload=payload, facts=facts, rules=rules, expected=dict(example.expected),
-                image=example.image, hint=hint, version=version,
+                image=example.image, version=version,
                 memory_rows=memory_snapshot(agent.id, exclude_id=example.id), exclude_id=example.id)
 
 
@@ -121,17 +128,20 @@ async def evaluate_replay(app, run_id, created_at, snapshot):
         if snapshot['image'] and not agent.vision:
             raise AnalysisError('Включите Vision для проверки тестового изображения')
         image = encoded_image(snapshot['image']) if snapshot['image'] else None
-        selected = await select_memory(app, agent, snapshot['payload']['message'], exclude_id=snapshot['exclude_id'],
-                                       snapshot=snapshot['memory_rows'])
+        payload = snapshot['payload']
+        result = short_promo_result(payload['message'], agent.fallback_language) if not image else None
+        selected = (dict(method='words', ids=[]) if result else await select_memory(
+            app, agent, payload['message'], exclude_id=snapshot['exclude_id'], snapshot=snapshot['memory_rows']))
         db.session.expire_all()
         current = db.session.get(AIAgent, agent.id)
         if not current or not current.consent or current.created_at != agent.created_at or current.revision != agent.revision:
             raise AnalysisError('Настройки или разрешение передачи данных изменились. Тест отменён')
-        result = await analyze(app, {**snapshot['payload'], 'approved_examples': selected['examples']}, image)
+        if result is None:
+            result = await analyze(app, {**payload, 'approved_examples': selected['examples']}, image)
         decision = SimpleNamespace(**result, has_image=bool(image),
                                    addressed_to_agent=snapshot['payload']['addressed_to_agent'])
-        if decision.language in ('UNKNOWN', 'MIXED') or (image and not snapshot['hint']):
-            decision.language = agent.fallback_language
+        decision.language = resolve_message_language(payload['message'], decision.language, agent.fallback_language,
+                                                       has_image=bool(image))
         policy_state, reason = policy(agent, decision, snapshot['facts'], snapshot['rules'])
         outcome = {key: getattr(decision, key) for key in EXPECTED_VALUES if key != 'policy_state'}
         outcome.update(policy_state=policy_state, confidence=decision.confidence, reply=redact(decision.reply, 1000),

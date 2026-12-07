@@ -51,6 +51,26 @@ class QueueTests(unittest.TestCase):
             {'next_analysis_at': datetime.utcnow() - timedelta(seconds=1)})
         db.session.commit()
 
+    def test_short_promo_requests_get_one_reply_per_participant_in_portuguese(self):
+        self.setup_agent(mode='AUTO', fallback_language='PORTUGUESE', subscription_promo_code='SAVE-42')
+        self.receive(
+            self.event(message(1, 'promo'), user_id=22),
+            self.event(message(2, 'promocode'), user_id=22),
+            self.event(message(3, 'promocode?'), user_id=23),
+        )
+        self.drain().assert_not_awaited()
+        self.drain().assert_not_awaited()
+        self.assertEqual([row.state for row in AIDecision.query.order_by(AIDecision.id)], ['SENT', 'IGNORED', 'SENT'])
+        self.assertEqual([item[2]['reply_to'] for item in self.telegram.sent], [1, 3])
+        for _, reply, _ in self.telegram.sent:
+            self.assertIn('código promocional', reply)
+            self.assertIn('<b>SAVE-42</b>', reply)
+
+        self.receive(self.event(message(4, 'cupom'), user_id=22))
+        self.drain().assert_not_awaited()
+        self.assertEqual(self.latest().state, 'IGNORED')
+        self.assertEqual(len(self.telegram.sent), 2)
+
     def test_text_album_and_follow_up_are_analyzed_once_and_get_one_reply(self):
         self.setup_agent(mode='AUTO', vision=True, language_profile='general', fallback_language='RUSSIAN')
         self.receive(
@@ -157,6 +177,57 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(model.await_count, 10)
         self.assertEqual(AIDecision.query.filter_by(state='OBSERVED').count(), 10)
         self.assertLessEqual(peak, 4)
+
+    def test_slow_chat_does_not_block_new_turns_and_busy_chats_do_not_cut_the_line(self):
+        self.setup_agent(mode='OBSERVE')
+        chats = [self.agent, *(AIAgent(name=f'Chat {index}', chat_id=f'-10077{index}', account_id=self.account_id,
+                                     mode='OBSERVE', consent=True)
+                              for index in range(1, 6))]
+        db.session.add_all(chats[1:])
+        db.session.commit()
+        chat_ids = [chat.id for chat in chats]
+        for index, chat in enumerate(chats):
+            for number in range(2 if index < 4 else 1):
+                event = self.event(message(index * 10 + number + 1, f'Chat {index}, message {number}'),
+                                   chat_id=int(chat.chat_id))
+                self.assistant._queue_message(chat, event)
+
+        async def dispatch():
+            slow_started = asyncio.Event()
+            release_slow = asyncio.Event()
+
+            async def analyze(app, payload, image):
+                if payload['message'] == 'Chat 0, message 0':
+                    slow_started.set()
+                    await release_slow.wait()
+                return decision_result(intent='SIMPLE_REACTION', action='IGNORE', reply='')
+
+            with patch('ai_assistant.analyze', new=AsyncMock(side_effect=analyze)):
+                await self.assistant.process_queue(wait=False)
+                first_wave = dict(self.assistant.queue_tasks)
+                try:
+                    await asyncio.wait_for(slow_started.wait(), 2)
+                    await asyncio.gather(*(first_wave[agent_id] for agent_id in chat_ids[1:4]))
+                    await self.assistant.process_queue(wait=False)
+                    second_wave = dict(self.assistant.queue_tasks)
+                    self.assertIs(second_wave[chat_ids[0]], first_wave[chat_ids[0]])
+                    self.assertTrue(set(chat_ids[4:]).issubset(second_wave))
+                    self.assertLessEqual(len(second_wave), 4)
+                    await asyncio.gather(*(task for agent_id, task in second_wave.items() if agent_id != chat_ids[0]))
+                    db.session.expire_all()
+                    self.assertEqual(AIDecision.query.filter_by(agent_id=chat_ids[0], state='ANALYZING').count(), 1)
+                    self.assertEqual(AIDecision.query.filter(AIDecision.agent_id.in_(chat_ids[4:]),
+                                                             AIDecision.state == 'OBSERVED').count(), 2)
+                finally:
+                    release_slow.set()
+                    await asyncio.gather(*first_wave.values())
+                for _ in range(2):
+                    await self.assistant.process_queue()
+
+        asyncio.run(dispatch())
+        db.session.expire_all()
+        self.assertEqual(AIDecision.query.filter_by(state='OBSERVED').count(), 10)
+        self.assertTrue(all(row.analysis_attempts == 1 for row in AIDecision.query.all()))
 
     def test_transient_analysis_retries_same_decision_and_sends_once(self):
         self.setup_agent(mode='AUTO')
@@ -435,6 +506,7 @@ class QueueTests(unittest.TestCase):
                 self.assertIsNotNone(job)
                 self.assertEqual(job.max_instances, 1)
                 self.assertTrue(job.coalesce)
+                self.assertEqual(job.kwargs, {'wait': False})
                 self.assertEqual(job.func.__self__, self.manager.ai_assistant)
             finally:
                 self.manager.scheduler.shutdown(wait=False)

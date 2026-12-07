@@ -12,6 +12,7 @@ from models import AIDecision, db
 
 MAX_ATTEMPTS = 3
 MAX_AGE = timedelta(minutes=10)
+MAX_ACTIVE_CHATS = 4
 QUIET_PERIOD = timedelta(seconds=3)
 MAX_COLLECTION_TIME = timedelta(seconds=8)
 MAX_PARTS = 16
