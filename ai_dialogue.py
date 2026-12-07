@@ -7,6 +7,17 @@ from models import AIMessage
 
 
 SOCIAL_INTENTS = frozenset(('GREETING', 'CASUAL_CHAT', 'FOOTBALL_DISCUSSION'))
+LOSS_INTENT = 'GAMBLING_LOSS_DISCUSSION'
+LOSS_REPLIES = {
+    'RUSSIAN': (
+        'Понимаю, что проигрыш может расстроить. В азартных играх возможны и выигрыш, и проигрыш. '
+        'Рассчитывать на казино как на источник дохода нельзя. Если хочется отыграться, лучше сделать паузу.'
+    ),
+    'ENGLISH': (
+        'Losing can be frustrating. Gambling can lead to both wins and losses and is not a reliable source of income. '
+        'If you feel like chasing a loss, consider taking a break.'
+    ),
+}
 DIALOGUE_PAUSE_SECONDS = 5
 DIRECT_TURN = (
     r'(?:привет|здравствуй(?:те)?|ты|вы|что|как|где|когда|почему|можно|скажи|ответь|помоги|'
@@ -83,6 +94,9 @@ def dialogue_history(agent_id, user_id, before_message_id):
 def dialogue_payload(agent, addressed, history=()):
     addressed = bool(getattr(agent, 'dialogue_enabled', False) and addressed)
     return dict(addressed_to_agent=addressed,
+                community_replies=agent.community_replies,
+                loss_replies=agent.loss_replies,
+                receipt_recheck=agent.receipt_recheck and agent.support_router,
                 dialogue_name=getattr(agent, 'dialogue_alias', '') if addressed else '',
                 dialogue_persona=agent.dialogue_persona if addressed else '',
                 dialogue_history=list(history) if addressed else [])

@@ -52,7 +52,14 @@ class ExampleTests(unittest.TestCase):
     def run_case(self, example, result=None, token=None, **kwargs):
         token = token or self.token(example)
         values = self.target_data(example, confirm_ai='on', request_token=token, **kwargs)
-        fake = AsyncMock(return_value=result or helpers.decision_result(language='RUSSIAN', reply='Привет!'))
+        decision = result or helpers.decision_result(language='RUSSIAN', reply='Привет!')
+
+        async def answer(app, name, instructions, payload, schema, image=None):
+            if name == 'community_reply_draft':
+                return dict(reply=decision['reply'], reply_language=payload['response_language'], fact_ids=decision['fact_ids'])
+            return decision
+
+        fake = AsyncMock(side_effect=answer)
         with patch('ai_engine.ask', fake), patch('ai_engine.verify_proposed_action', new=AsyncMock()):
             response = self.client.post(f'/assistant/{self.agent.id}/examples/{example.id}/run', data=values)
         db.session.expire_all()
@@ -153,11 +160,11 @@ class ExampleTests(unittest.TestCase):
         token = self.token(example)
         self.app.telegram_manager = None
         _, fake = self.run_case(example, token=token)
-        fake.assert_awaited_once()
+        self.assertEqual([call.args[1] for call in fake.await_args_list], ['community_decision', 'community_reply_draft'])
         self.assertEqual(AIReplayRun.query.one().state, 'PASS')
         self.assertEqual(AIDecision.query.count(), 0)
         self.assertFalse(self.telegram.sent or self.telegram.deleted)
-        payload = fake.call_args.args[3]
+        payload = fake.await_args_list[0].args[3]
         self.assertEqual(payload['approved_examples'], [])
         self.assertEqual(payload['slang'], {})
         self.assertTrue(payload['has_user_language_hint'])
@@ -205,10 +212,12 @@ class ExampleTests(unittest.TestCase):
         _, fake = self.run_case(example, helpers.decision_result(language='RUSSIAN', intent='CASUAL_CHAT',
                                                                   reply='Проверяю, чтобы шутки не перегревались.'))
         self.assertEqual(AIReplayRun.query.one().state, 'PASS')
-        self.assertTrue(fake.call_args.args[3]['addressed_to_agent'])
-        self.assertEqual(fake.call_args.args[3]['dialogue_persona'], 'Дружелюбный робот')
-        self.assertEqual(fake.call_args.args[3]['project']['name'], 'Project A')
-        self.assertEqual(fake.call_args.args[3]['project']['aliases'], ['Проект А'])
+        routing, draft = [call.args[3] for call in fake.await_args_list]
+        self.assertTrue(routing['addressed_to_agent'])
+        self.assertNotIn('dialogue_persona', routing)
+        self.assertEqual(draft['persona'], 'Дружелюбный робот')
+        self.assertEqual(draft['project_name'], 'Project A')
+        self.assertEqual(routing['project']['aliases'], ['Проект А'])
         self.assertEqual(self.telegram.sent, [])
 
     def test_replay_requires_api_confirmation_consent_and_key(self):
@@ -317,9 +326,9 @@ class ExampleTests(unittest.TestCase):
         self.assertEqual(self.client.get('/media/' + name).status_code, 404)
         self.agent.vision = True
         db.session.commit()
-        _, fake = self.run_case(example, result=helpers.decision_result(language='ENGLISH', payment_evidence='OTHER'))
+        _, fake = self.run_case(example, result=helpers.decision_result(language='ENGLISH', reply='Привет!', payment_evidence='OTHER'))
         self.assertEqual(AIReplayRun.query.one().outcome['language'], 'RUSSIAN')
-        self.assertEqual(fake.call_args.args[-1]['type'], 'input_image')
+        self.assertEqual(fake.await_args_list[0].args[-1]['type'], 'input_image')
 
     def test_replay_without_vision_records_safe_error_not_action(self):
         self.add(image=fixtures.picture())

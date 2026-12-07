@@ -36,6 +36,7 @@ CLASSIFICATION_LABELS = {
 
 INTENT_LABELS = {
     'DEPOSIT_PROBLEM': 'Депозит не поступил', 'WITHDRAWAL_PROBLEM': 'Проблема с выводом',
+    'WITHDRAWAL_METHOD': 'Способ вывода',
     'BALANCE_PROBLEM': 'Вопрос о балансе', 'ACCOUNT_PROBLEM': 'Проблема с аккаунтом',
     'SUPPORT_REQUEST': 'Обращение в поддержку', 'TECHNICAL_PROBLEM': 'Техническая проблема',
     'MANAGER_VERIFICATION': 'Проверка менеджера',
@@ -44,6 +45,7 @@ INTENT_LABELS = {
     'SUBSCRIPTION_PROMO_CODE': 'Запрос промокода за подписку',
     'COMPLAINT': 'Жалоба', 'HOW_TO_REGISTER': 'Регистрация',
     'INFORMATION': 'Справочный вопрос', 'GAMBLING_INSTRUCTIONS': 'Вопрос о правилах игры',
+    'GAMBLING_LOSS_DISCUSSION': 'Разговор о проигрыше',
     'BONUS_INFO_REQUEST': 'Вопрос о бонусе', 'FREE_SPIN_INFO_REQUEST': 'Вопрос о фриспинах',
     'WAGERING_INFO_REQUEST': 'Условия бонуса', 'PROMO_INFO_REQUEST': 'Вопрос об акции',
     'PROMO_CODE_INFO': 'Вопрос о промокоде', 'CONTEST_INFO_REQUEST': 'Вопрос о конкурсе',
@@ -69,6 +71,12 @@ SCENARIO_EXAMPLES = {
         text='Вот подтверждение оплаты. Деньги с кошелька списались.',
         reply_context='Вчера пополнил баланс, но депозит ещё не поступил.',
         expected={'intent': 'DEPOSIT_PROBLEM'},
+    ),
+    'withdrawal_method': dict(
+        title='Способ вывода',
+        text='Hello how to withdraw',
+        reply_context='',
+        expected={'intent': 'WITHDRAWAL_METHOD', 'classification': 'SAFE', 'action': 'REPLY', 'policy_state': 'READY'},
     ),
     'withdrawal': dict(
         title='Задержка вывода',

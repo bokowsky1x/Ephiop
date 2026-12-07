@@ -39,6 +39,8 @@ def create_app(telegram_manager=None):
         for name, definition in {
             'semantic_memory': 'BOOLEAN NOT NULL DEFAULT 0',
             'dialogue_enabled': 'BOOLEAN NOT NULL DEFAULT 0',
+            'loss_replies': 'BOOLEAN NOT NULL DEFAULT 0',
+            'receipt_recheck': 'BOOLEAN NOT NULL DEFAULT 0',
             'dialogue_override': 'BOOLEAN NOT NULL DEFAULT 0',
             'inherit_project_settings': 'BOOLEAN NOT NULL DEFAULT 0',
             'project_chat_paused': 'BOOLEAN NOT NULL DEFAULT 0',

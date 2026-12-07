@@ -44,10 +44,13 @@
   <legend class="fs-6 fw-semibold">Когда отвечать</legend>
   {% if agent and agent.shared_agent_id %}
   {{ option('dialogue_override', 'Отдельные настройки ответов для этого чата') }}
-  <p class="form-text">Включите, чтобы настроить два пункта ниже. По умолчанию чат берёт их из <a href="{{ url_for('assistant.edit', agent_id=primary_agent.id, tab='dialogue') }}">настроек основного агента</a>, где также задаются имя и характер.</p>
+  <p class="form-text">Включите, чтобы изменить настройки ответов в этом чате. По умолчанию используются <a href="{{ url_for('assistant.edit', agent_id=primary_agent.id, tab='dialogue') }}">настройки основного агента</a>.</p>
   {% endif %}
   {{ option('dialogue_enabled', 'Вести диалог при прямом обращении') }}
   {{ option('community_replies', 'Приветствовать и отвечать в общей беседе') }}
+  {{ option('loss_replies', 'Отвечать на разговоры о проигрышах без прямого обращения') }}
+  {{ option('receipt_recheck', 'Дополнительно проверять изображения на платёжные чеки') }}
+  <div class="form-text">Для повторной проверки нужны анализ изображений и направление в поддержку. Это дополнительный запрос к OpenAI.</div>
   {% if creating or not agent.shared_agent_id %}
   {{ option('image_generation_enabled', 'Разрешить платную генерацию изображений: одна попытка на участника за 24 часа') }}
   <div class="form-text">При включённых диалогах и в режиме AUTO. Например: «Бендер, нарисуй туманное озеро».</div>

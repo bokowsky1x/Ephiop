@@ -44,6 +44,11 @@
     {% endfor %}
   </nav>
   <div class="agent-settings-content">
+    {% if tab == 'moderation' and agent.shared_agent_id and primary_agent %}
+      <p class="small text-secondary">Администратор для команды «спам» в <a href="{{ url_for('assistant.edit', agent_id=primary_agent.id, tab='moderation') }}">настройках основного агента</a>
+        {% if primary_agent.training_admin_username %} — @{{ primary_agent.training_admin_username }}.{% else %} пока не указан.{% endif %}
+      </p>
+    {% endif %}
     {% if tab == 'diagnostics' %}
       {% include '_assistant_diagnostics.html' %}
     {% elif tab == 'chats' %}
@@ -64,13 +69,11 @@
         <div class="col-md-4"><label for="linked-chat-id" class="form-label">ID нового чата</label><input id="linked-chat-id" class="form-control" name="chat_id" required pattern="-\d+" placeholder="-100…"></div>
         <div class="col-12"><button type="submit" class="btn btn-primary"><i class="bi bi-plus-circle me-1"></i>Добавить чат</button></div>
       </form>
-    {% elif agent.inherit_project_settings and tab != 'advanced' %}
-      <h2 class="fs-5 mb-3">{{ {'settings':'Подключение и режим', 'dialogue':'Диалоги', 'scenarios':'Поддержка', 'moderation':'Модерация', 'knowledge':'Источники'}[tab] }}</h2>
+    {% elif agent.inherit_project_settings and tab not in ('advanced', 'dialogue') %}
+      <h2 class="fs-5 mb-3">{{ {'settings':'Подключение и режим', 'scenarios':'Поддержка', 'moderation':'Модерация', 'knowledge':'Источники'}[tab] }}</h2>
       <p>Этот чат использует <a href="{{ url_for('assistant.edit', agent_id=primary_agent.id, tab=tab) }}">настройки основного агента</a>.</p>
       {% if tab == 'settings' %}
         <p>Агент отвечает на языке сообщения участника.</p>
-      {% elif tab == 'dialogue' %}
-        <a href="{{ url_for('assistant.edit', agent_id=agent.id, tab='examples', scenario='dialogue') }}">Тест диалога в этом чате</a>
       {% elif tab == 'moderation' %}
         <a href="{{ url_for('assistant.edit', agent_id=agent.id, tab='examples', scenario='spam') }}">Тест на спам в этом чате</a>
       {% endif %}

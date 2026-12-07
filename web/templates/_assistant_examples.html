@@ -49,7 +49,7 @@
   {% if example.guidance %}<p class="text-break small" style="white-space:pre-wrap">Пояснение: {{ example.guidance }}</p>{% endif %}
   <form method="post" action="{{ url_for('assistant.run_example', agent_id=agent.id, example_id=example.id) }}" class="mb-3">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="agent_created_at" value="{{ agent.created_at.isoformat() }}"><input type="hidden" name="example_created_at" value="{{ example.created_at.isoformat() }}"><input type="hidden" name="request_token" value="{{ replay_tokens[example.id] }}">
-    <div class="form-check mb-2"><input id="run-confirm-{{ example.id }}" class="form-check-input" type="checkbox" name="confirm_ai" required><label for="run-confirm-{{ example.id }}" class="form-check-label small">Разрешаю платный запрос OpenAI с этим обезличенным примером. Telegram не используется.</label></div>
+    <div class="form-check mb-2"><input id="run-confirm-{{ example.id }}" class="form-check-input" type="checkbox" name="confirm_ai" required><label for="run-confirm-{{ example.id }}" class="form-check-label small">Разрешаю запросы к платному API OpenAI с этим обезличенным примером. Telegram не используется.</label></div>
     <button type="submit" class="btn btn-outline-primary" {{ 'disabled' if example.running else '' }}><i class="bi bi-play me-1"></i>{{ 'Проверяется' if example.running else 'Проверить без публикации' }}</button>
   </form>
   {% if example.runs %}

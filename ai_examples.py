@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from ai_dialogue import dialogue_payload
 from ai_engine import (ACTIONS, CLASSIFICATIONS, INTENTS, LANGUAGES, AnalysisError,
                        analysis_resources, analyze, encoded_image, failure_message, redact, redact_message_text,
-                       short_promo_result)
+                       short_template_result)
 from ai_knowledge import verified_facts
 from ai_links import has_blocked_link, has_payment_receipt_link
 from ai_locales import has_language_hint, locale_payload, resolve_message_language
@@ -105,7 +105,7 @@ def replay_snapshot(app, agent, example):
                                  is_ai=False) if example.reply_context else None,
                    preferred_language='UNKNOWN' if hint else agent.fallback_language, has_user_language_hint=hint,
                    permissions=dict(allow_delete=agent.allow_delete, allow_ban=agent.allow_ban, support_router=agent.support_router),
-                   recent_messages=[], user_history=[], verified_facts=facts, now=datetime.utcnow().isoformat(),
+                   verified_facts=facts, now=datetime.utcnow().isoformat(),
                    **locale, **dialogue, **project, moderation_rules=rules,
                    approved_examples=approved_examples(agent.id, exclude_id=example.id, message=example.text))
     if has_payment_receipt_link(message) and not has_blocked_link(agent, message):
@@ -129,7 +129,8 @@ async def evaluate_replay(app, run_id, created_at, snapshot):
             raise AnalysisError('Включите Vision для проверки тестового изображения')
         image = encoded_image(snapshot['image']) if snapshot['image'] else None
         payload = snapshot['payload']
-        result = short_promo_result(payload['message'], agent.fallback_language) if not image else None
+        result = short_template_result(payload['message'], agent.fallback_language,
+                                       has_reply=bool(payload['reply_to'])) if not image else None
         selected = (dict(method='words', ids=[]) if result else await select_memory(
             app, agent, payload['message'], exclude_id=snapshot['exclude_id'], snapshot=snapshot['memory_rows']))
         db.session.expire_all()

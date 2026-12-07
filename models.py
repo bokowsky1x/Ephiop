@@ -273,6 +273,8 @@ class AIAgent(db.Model):
     memory_error = db.Column(db.Text, default='', nullable=False)
     memory_retry_at = db.Column(db.DateTime)
     community_replies = db.Column(db.Boolean, default=False, nullable=False)
+    loss_replies = db.Column(db.Boolean, default=False, nullable=False)
+    receipt_recheck = db.Column(db.Boolean, default=False, nullable=False)
     dialogue_enabled = db.Column(db.Boolean, default=False, nullable=False)
     dialogue_override = db.Column(db.Boolean, default=False, nullable=False)
     image_generation_enabled = db.Column(db.Boolean, default=False, nullable=False)

@@ -194,7 +194,7 @@ class CombinedTests(unittest.TestCase):
                 _, model = self.handle(self.event(helpers.message(2, 'Project B')),
                     helpers.decision_result(intent='COMMUNITY_RULE_VIOLATION', classification='RULE_VIOLATION',
                                             action='DELETE', rule_ids=[PROJECT_RULE_ID], reply=''))
-                self.assertEqual(model.call_args.args[1]['recent_messages'][0]['text'], 'Проект A https://official.example')
+                self.assertNotIn('recent_messages', model.call_args.args[1])
                 self.assertEqual(self.latest().state, 'DELETED')
         msg = helpers.message(3, 'Открыть', entities=[MessageEntityTextUrl(0, 7, 'https://competitor.example/go?secret=value')])
         _, model = self.handle(self.event(msg), helpers.decision_result(intent='COMMUNITY_RULE_VIOLATION',
@@ -252,7 +252,7 @@ class CombinedTests(unittest.TestCase):
         self.set_training_admin()
         other_chat = AIAgent(shared_agent_id=self.agent.id, chat_id='-100777', name=self.agent.name,
                              account_id=self.account_id, consent=True, mode='ASSIST', fallback_language='ENGLISH',
-                             allow_delete=True, allow_ban=True, training_admin_username='nightadmin')
+                             allow_delete=True, allow_ban=True, training_admin_id=99)
         unrelated = AIAgent(chat_id='-100999', name=self.agent.name, account_id=self.account_id,
                             consent=True, mode='OBSERVE')
         db.session.add_all([other_chat, unrelated])
@@ -272,6 +272,7 @@ class CombinedTests(unittest.TestCase):
                                  user_id=45, chat_id=chat_id)
             self.handle(command)[1].assert_not_awaited()
         rule = AIModerationRule.query.filter_by(preset_key=CHAT_SPAM_PRESET).one()
+        self.assertEqual(self.agent.training_admin_id, 45)
         self.assertEqual((rule.agent_id, rule.example), (self.agent.id, sample))
         self.assertEqual([action[0] for action in self.telegram.banned], [-100777, -100123])
 
@@ -286,6 +287,50 @@ class CombinedTests(unittest.TestCase):
             rules = model.call_args.args[1]['moderation_rules']
             self.assertEqual([(row['id'], row['example']) for row in rules],
                              [] if chat_id == -100999 else [(rule.id, sample)])
+
+    def test_linked_chats_use_the_new_primary_admin_and_check_rights_in_the_target_chat(self):
+        self.set_training_admin()
+        primary_id = self.agent.id
+        primary_path = f'/assistant/{primary_id}'
+        data = dict(csrf_token=self.csrf, agent_created_at=self.agent_created_at, agent_revision=str(self.agent.revision))
+        self.client.post(primary_path + '/chats', data={**data, 'chat_id': '-100777'})
+        child = AIAgent.query.filter_by(shared_agent_id=primary_id).one()
+        child.training_admin_username, child.training_admin_id = 'nightadmin', 45
+        self.agent.training_admin_id = 45
+        db.session.commit()
+        previous_revision = child.revision
+        response = self.client.post(primary_path, data={**data, 'section': 'moderation',
+            'allow_delete': 'on', 'allow_ban': 'on', 'training_admin_username': '@NewAdmin'})
+        self.assertIn('tab=moderation', response.location)
+        db.session.expire_all()
+        self.assertGreater(child.revision, previous_revision)
+        self.assertIsNone(self.agent.training_admin_id)
+        page = self.client.get(f'/assistant/{child.id}?tab=moderation').get_data(as_text=True)
+        self.assertIn('@newadmin', page)
+        self.assertNotIn('@nightadmin', page)
+
+        self.telegram.get_entity = AsyncMock(return_value=SimpleNamespace(id=46))
+        can_moderate = False
+        original_permissions = self.telegram.get_permissions
+
+        async def rights(chat, user):
+            if user == 46:
+                return SimpleNamespace(is_creator=chat == -100777 and can_moderate)
+            return await original_permissions(chat, user)
+
+        self.telegram.get_permissions = rights
+        self.event(helpers.message(1, 'Fake investment ad'), chat_id=-100777)
+        for command_id, author in ((10, 45), (11, 46)):
+            command = self.event(helpers.message(command_id, 'spam', reply_to_msg_id=1), user_id=author, chat_id=-100777)
+            self.handle(command)[1].assert_not_awaited()
+        self.assertEqual(self.telegram.operations, [])
+        can_moderate = True
+        command = self.event(helpers.message(12, 'спам', reply_to_msg_id=1), user_id=46, chat_id=-100777)
+        self.handle(command)[1].assert_not_awaited()
+        self.assertEqual(self.telegram.operations, ['ban', 'delete'])
+        self.assertEqual(self.agent.training_admin_id, 46)
+        rule = AIModerationRule.query.filter_by(preset_key=CHAT_SPAM_PRESET).one()
+        self.assertEqual((rule.agent_id, rule.example), (primary_id, 'Fake investment ad'))
 
     def test_chat_spam_migration_preserves_examples_and_relinks_saved_tests(self):
         db.session.add_all([

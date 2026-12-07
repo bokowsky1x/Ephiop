@@ -20,13 +20,14 @@ from web.routes.profile import run
 
 assistant_bp = Blueprint('assistant', __name__)
 MODES = ('OFF', 'OBSERVE', 'ASSIST', 'AUTO')
-FLAGS = ('consent', 'community_replies', 'support_router', 'information', 'vision', 'scam_detection', 'allow_delete', 'allow_ban', 'semantic_memory')
+FLAGS = ('consent', 'community_replies', 'loss_replies', 'receipt_recheck', 'support_router', 'information',
+         'vision', 'scam_detection', 'allow_delete', 'allow_ban', 'semantic_memory')
 DELETE_FLAGS = ('delete_personal_data', 'delete_payment_data', 'delete_identity_documents')
-CHAT_DIALOGUE_FLAGS = ('dialogue_enabled', 'community_replies')
+CHAT_DIALOGUE_FLAGS = ('dialogue_enabled', 'community_replies', 'loss_replies', 'receipt_recheck')
 SHARED_AGENT_FIELDS = (
     'name', 'account_id', 'dialogue_alias', 'dialogue_persona', *CHAT_DIALOGUE_FLAGS,
     'image_generation_enabled', 'project_name', 'project_aliases', 'project_moderation_action',
-    'block_external_links', 'allowed_links', 'training_admin_username', 'support_contact', 'subscription_promo_code',
+    'block_external_links', 'allowed_links', 'support_contact', 'subscription_promo_code',
 )
 SUPPORT_FIELDS = ('support_contact', 'support_text', 'privacy_text', 'manager_verification_text', 'bonus_help_text')
 PROJECT_SETTINGS_FIELDS = tuple(dict.fromkeys((
@@ -150,9 +151,11 @@ def settings(agent, data, *, section=None):
     if len(usernames_text) > 4000 or len(usernames) > 100 or any(
             not re.fullmatch(r'[a-z][a-z0-9_]{0,31}', value, flags=re.ASCII) for value in usernames):
         raise ValueError('Белый список авторов: до 100 Telegram @username латиницей, по одному на строку')
-    training_admin = data.get('training_admin_username', agent.training_admin_username or '').strip().removeprefix('@').lower()
-    if training_admin and not re.fullmatch(r'[a-z][a-z0-9_]{3,31}', training_admin, flags=re.ASCII):
-        raise ValueError('Укажите Telegram @username администратора латинскими буквами, цифрами и подчёркиванием')
+    training_admin = agent.training_admin_username
+    if not agent.shared_agent_id:
+        training_admin = data.get('training_admin_username', training_admin or '').strip().removeprefix('@').lower()
+        if training_admin and not re.fullmatch(r'[a-z][a-z0-9_]{3,31}', training_admin, flags=re.ASCII):
+            raise ValueError('Укажите Telegram @username администратора латинскими буквами, цифрами и подчёркиванием')
     project_name = ' '.join(data.get('project_name', agent.project_name or '').split())
     project_aliases = data.get('project_aliases', agent.project_aliases or '')
     aliases = list(dict.fromkeys(line.strip() for line in project_aliases.splitlines() if line.strip()))
@@ -233,7 +236,9 @@ def section_settings(agent, section):
     if (form.get('agent_created_at') != agent.created_at.isoformat()
             or form.get('agent_revision') != str(agent.revision)):
         raise ValueError('Настройки изменились. Обновите страницу')
-    section_fields = LANGUAGE_FIELDS if agent.inherit_project_settings else SETTING_FIELDS[section]
+    section_fields = SETTING_FIELDS[section]
+    if agent.inherit_project_settings:
+        section_fields = CHAT_DIALOGUE_FLAGS if section == 'dialogue' else LANGUAGE_FIELDS
     data = {}
     for fields in SETTING_FIELDS.values():
         for key in fields:
@@ -260,8 +265,10 @@ def apply_linked_settings(primary, chat, *, stopping=False, refresh=False):
     if chat.inherit_project_settings:
         shared = inherited_settings(primary, chat.project_chat_paused)
     else:
-        shared = {key: getattr(primary, key) for key in SHARED_AGENT_FIELDS
-                  if not chat.dialogue_override or key not in CHAT_DIALOGUE_FLAGS}
+        shared = {key: getattr(primary, key) for key in SHARED_AGENT_FIELDS}
+    if chat.dialogue_override:
+        for key in CHAT_DIALOGUE_FLAGS:
+            shared.pop(key, None)
     updates = {key: value for key, value in shared.items() if getattr(chat, key) != value}
     if not updates and not refresh:
         return
@@ -269,8 +276,6 @@ def apply_linked_settings(primary, chat, *, stopping=False, refresh=False):
         raise ValueError('Дождитесь завершения действия в подключённом чате')
     if 'account_id' in updates and not chat.inherit_project_settings:
         chat.mode = 'OFF'
-    if 'training_admin_username' in updates or 'account_id' in updates:
-        chat.training_admin_id = primary.training_admin_id
     if not chat.inherit_project_settings and 'support_contact' in updates:
         notices = chat.privacy_text + chat.support_text + shared['support_contact']
         if len(notices.encode('utf-16-le')) // 2 > 750:
@@ -280,13 +285,13 @@ def apply_linked_settings(primary, chat, *, stopping=False, refresh=False):
     invalidate_decisions(chat)
 
 
-def sync_linked_chats(agent, *, stopping=False, source_language_changed=False):
+def sync_linked_chats(agent, *, stopping=False, source_language_changed=False, training_admin_changed=False):
     if agent.shared_agent_id:
         return
     for chat in AIAgent.query.filter_by(shared_agent_id=agent.id).all():
         if not stopping or chat.inherit_project_settings:
             apply_linked_settings(agent, chat, stopping=stopping,
-                                  refresh=source_language_changed and chat.inherit_project_settings)
+                                  refresh=training_admin_changed or (source_language_changed and chat.inherit_project_settings))
 
 
 def review_context(agent_id, query):
@@ -334,13 +339,15 @@ def edit(agent_id):
             abort(400)
         tab = section or 'settings'
         try:
-            if agent.inherit_project_settings and section != 'advanced':
+            if agent.inherit_project_settings and section not in ('advanced', 'dialogue'):
                 raise ValueError('Рабочие настройки меняются у основного агента')
             if AIDecision.query.filter_by(agent_id=agent.id, state='RUNNING').first():
                 raise ValueError('Дождитесь завершения текущего действия')
             source_language = (agent.fallback_language, agent.custom_language)
+            training_admin = agent.training_admin_username
             settings(agent, section_settings(agent, section) if section else request.form, section=section or None)
-            sync_linked_chats(agent, source_language_changed=source_language != (agent.fallback_language, agent.custom_language))
+            sync_linked_chats(agent, source_language_changed=source_language != (agent.fallback_language, agent.custom_language),
+                              training_admin_changed=training_admin != agent.training_admin_username)
             AIDecision.query.filter_by(agent_id=agent.id).filter(AIDecision.state.in_(('READY', 'REVIEW'))).update({'state': 'STALE'}, synchronize_session='fetch')
             db.session.commit()
             flash('Настройки сохранены', 'success')
@@ -417,7 +424,7 @@ def attach_chat(agent_id):
             locale = {key: getattr(primary, key) for key in ('language_instructions', 'glossary')}
         chat = AIAgent(shared_agent_id=primary.id, inherit_project_settings=True, chat_id=chat_id, fallback_language=language,
                        custom_language=custom_language, language_profile=profile,
-                       training_admin_id=primary.training_admin_id, **locale, **inherited_settings(primary))
+                       **locale, **inherited_settings(primary))
         db.session.add(chat)
         db.session.commit()
         flash('Чат подключён с настройками основного агента. Язык можно изменить в дополнительных настройках.', 'success')

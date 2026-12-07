@@ -10,8 +10,11 @@
       <a class="btn btn-sm btn-outline-primary" href="{{ url_for('assistant.edit', agent_id=agent.id, tab='examples', scenario='deposit') }}"><i class="bi bi-play me-1"></i>Тест</a>
     </div>
     <div class="list-group-item d-flex flex-wrap justify-content-between align-items-center gap-2">
-      <div><strong>Вывод и баланс</strong><div class="small text-muted">Направить в поддержку без обещаний о сроках и подтверждений платежа.</div></div>
-      <a class="btn btn-sm btn-outline-primary" href="{{ url_for('assistant.edit', agent_id=agent.id, tab='examples', scenario='withdrawal') }}"><i class="bi bi-play me-1"></i>Тест</a>
+      <div><strong>Вывод и баланс</strong><div class="small text-muted">Для обычного вопроса объяснить способ вывода. При задержке или ошибке направить в поддержку.</div></div>
+      <div class="d-flex flex-wrap gap-2">
+        <a class="btn btn-sm btn-outline-primary" href="{{ url_for('assistant.edit', agent_id=agent.id, tab='examples', scenario='withdrawal_method') }}"><i class="bi bi-play me-1"></i>Способ вывода</a>
+        <a class="btn btn-sm btn-outline-primary" href="{{ url_for('assistant.edit', agent_id=agent.id, tab='examples', scenario='withdrawal') }}"><i class="bi bi-play me-1"></i>Задержка вывода</a>
+      </div>
     </div>
     <div class="list-group-item d-flex flex-wrap justify-content-between align-items-center gap-2">
       <div><strong>Аккаунт и технические проблемы</strong><div class="small text-muted">Дать официальный контакт, не требуя паролей и кодов.</div></div>

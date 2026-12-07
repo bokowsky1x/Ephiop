@@ -10,10 +10,10 @@ from types import SimpleNamespace
 from telethon import errors
 from telethon.utils import get_peer_id
 
-from ai_dialogue import (DIALOGUE_PAUSE_SECONDS, SOCIAL_INTENTS, current_username, dialogue_history,
+from ai_dialogue import (DIALOGUE_PAUSE_SECONDS, LOSS_INTENT, LOSS_REPLIES, SOCIAL_INTENTS, current_username, dialogue_history,
                          dialogue_payload, is_address_ping, is_addressed, is_social_dialogue, ping_result)
-from ai_engine import (INFO_INTENTS, SCAM_INTENTS, SUPPORT_INTENTS, AnalysisError, analyze, failure_message, fingerprint, image_content, redact,
-                       redact_message_text, short_promo_result, translate_reply)
+from ai_engine import (INFO_INTENTS, SCAM_INTENTS, SUPPORT_INTENTS, WITHDRAWAL_METHOD, AnalysisError, analyze, failure_message,
+                       fingerprint, image_content, redact, redact_message_text, short_template_result, translate_reply)
 from ai_images import generate_picture, image_notice, image_prompt, reserve_image
 from ai_knowledge import ingest, telegram_source, verified_facts, archive
 from ai_links import has_blocked_link, has_payment_receipt_link, message_links
@@ -29,6 +29,7 @@ SUPPORT_TEMPLATES = {
     'BONUS_HELP': 'bonus_help_text',
     'SUBSCRIPTION_PROMO_CODE': 'subscription_promo_code',
 }
+GENERAL_SUPPORT_TOPICS = {'ACCOUNT_PROBLEM', 'TECHNICAL_PROBLEM', 'SUPPORT_REQUEST'}
 DEFAULT_SUPPORT_SCENARIOS = {
     'MANAGER_VERIFICATION': {
         'RUSSIAN': 'По переписке в личных сообщениях нельзя подтвердить личность менеджера. Проверьте контакт через официальную поддержку. Никому не отправляйте пароли, коды или деньги по просьбе из личных сообщений.',
@@ -67,6 +68,20 @@ PROMO_SPINS_WAGERING_REPLY = {
         'Depositing or withdrawing your own funds does not reset the wagering progress you have already made.'
     ),
 }
+WITHDRAWAL_METHOD_REPLY = {
+    'RUSSIAN': (
+        'Средства выводятся тем же способом, которым вы пополняли счёт. '
+        'Если возникли проблемы, обратитесь в службу поддержки казино через официальный сайт.'
+    ),
+    'ENGLISH': (
+        'Withdrawals are made using the same method you used to make your deposit. '
+        "If you experience any issues, please contact the casino's support team through the official website."
+    ),
+}
+FIXED_INFO_REPLIES = {
+    'PROMO_SPINS_WAGERING': (PROMO_SPINS_WAGERING_REPLY, 'Подготовлен ответ об отыгрыше подарочных спинов'),
+    WITHDRAWAL_METHOD: (WITHDRAWAL_METHOD_REPLY, 'Подготовлен ответ о способе вывода'),
+}
 SENSITIVE = {'PERSONAL_DATA', 'PAYMENT_DATA', 'IDENTITY_DOCUMENT'}
 MODERATION_ACTIONS = frozenset(('DELETE', 'BAN', 'DELETE_BAN'))
 PROTECTED_SENDER_ROLES = frozenset(('OWNER', 'ADMIN', 'MODERATOR', 'ANONYMOUS_ADMIN', 'OWN_ACCOUNT', 'ALLOWLISTED'))
@@ -102,11 +117,14 @@ def _legacy_privacy_warning(language, payment=False, support=True):
     return warning
 
 
-def support_reply(language, agent=None):
+def support_reply(language, agent=None, *, general=False):
     custom = custom_notice(agent, language, 'support_text')
     contact = agent.support_contact if agent else 'support@betjam.com'
     if custom:
         return custom + (' ' + contact if contact else '')
+    if general:
+        text = 'Обратитесь в официальную службу поддержки.' if language == 'RUSSIAN' else 'Please contact official support.'
+        return text + (' ' + contact if contact else '')
     if language not in NOTICE_LANGUAGES:
         return ''
     if language == 'RUSSIAN':
@@ -151,13 +169,21 @@ def warning_language(agent, language, classification):
     return notice_source_language(agent, language, *fields)
 
 
+def general_support(decision):
+    return decision.intent in GENERAL_SUPPORT_TOPICS and decision.classification == 'SAFE'
+
+
+def training_admin_owner(agent):
+    return db.session.get(AIAgent, agent.shared_agent_id) if agent.shared_agent_id else agent
+
+
 def reply_source_language(agent, decision):
     if decision.intent == 'SUBSCRIPTION_PROMO_CODE':
         return decision.language if decision.language in SUBSCRIPTION_PROMO_REPLIES else 'ENGLISH'
-    if decision.intent == 'PROMO_SPINS_WAGERING':
-        return 'RUSSIAN' if decision.language == 'RUSSIAN' else 'ENGLISH'
-    if decision.model == 'Прямое обращение' and decision.language not in NOTICE_LANGUAGES:
-        return 'ENGLISH'
+    if decision.intent in FIXED_INFO_REPLIES:
+        return decision.language if decision.language in FIXED_INFO_REPLIES[decision.intent][0] else 'ENGLISH'
+    if decision.intent == LOSS_INTENT:
+        return decision.language if decision.language in LOSS_REPLIES else 'ENGLISH'
     if decision.intent in SUPPORT_TEMPLATES:
         if decision.intent in DEFAULT_SUPPORT_SCENARIOS and not getattr(agent, SUPPORT_TEMPLATES[decision.intent]):
             return 'RUSSIAN' if decision.language == 'RUSSIAN' else 'ENGLISH'
@@ -165,7 +191,11 @@ def reply_source_language(agent, decision):
     if decision.classification in SENSITIVE:
         return warning_language(agent, decision.language, decision.classification)
     if decision.intent in SUPPORT_INTENTS:
+        if general_support(decision) and not project_settings_owner(agent).support_text:
+            return 'RUSSIAN' if decision.language == 'RUSSIAN' else 'ENGLISH'
         return notice_source_language(agent, decision.language, 'support_text')
+    if decision.model == 'Прямое обращение' and decision.language not in NOTICE_LANGUAGES:
+        return 'ENGLISH'
     return decision.language
 
 
@@ -186,13 +216,15 @@ def policy(agent, decision, facts, rules=None):
     if decision.action in ('REPLY', 'WARN') and decision.language not in LANGUAGE_LABELS:
         return 'REVIEW', 'Язык текущего сообщения не удалось определить'
     template_field = SUPPORT_TEMPLATES.get(decision.intent)
-    if template_field or decision.intent == 'PROMO_SPINS_WAGERING':
+    fixed_reply = FIXED_INFO_REPLIES.get(decision.intent)
+    if template_field or fixed_reply:
         decision.reply = ''
         if decision.action != 'REPLY' or decision.classification != 'SAFE' or decision.confidence < agent.reply_confidence:
             return 'REVIEW', 'Уточните запрос участника'
-        if decision.intent == 'PROMO_SPINS_WAGERING':
-            decision.reply = PROMO_SPINS_WAGERING_REPLY.get(decision.language, PROMO_SPINS_WAGERING_REPLY['ENGLISH'])
-            return 'READY', 'Подготовлен ответ об отыгрыше подарочных спинов'
+        if fixed_reply:
+            replies, reason = fixed_reply
+            decision.reply = replies[reply_source_language(agent, decision)]
+            return 'READY', reason
         decision.reply = getattr(agent, template_field)
         if decision.intent == 'SUBSCRIPTION_PROMO_CODE':
             if not decision.reply:
@@ -208,6 +240,14 @@ def policy(agent, decision, facts, rules=None):
         if not decision.reply:
             return 'REVIEW', 'Задайте шаблон для этого сценария в настройках поддержки'
         return 'READY', 'Подготовлен ответ из шаблона поддержки'
+    if decision.intent == LOSS_INTENT and decision.classification == 'SAFE' and not (decision.rule_ids or decision.fact_ids):
+        decision.reply = ''
+        if decision.action == 'IGNORE' or (decision.action == 'REPLY' and not agent.loss_replies):
+            return 'IGNORED', 'Ответ о риске проигрыша не требуется'
+        if decision.action != 'REPLY' or decision.confidence < agent.reply_confidence:
+            return 'REVIEW', 'Недостаточно контекста для ответа о проигрыше'
+        decision.reply = LOSS_REPLIES[reply_source_language(agent, decision)]
+        return 'READY', 'Подготовлен ответ о риске проигрыша'
     if decision.intent in {'HOW_TO_REGISTER', 'GAMBLING_INSTRUCTIONS', 'UNKNOWN'}:
         return 'REVIEW', 'Требуется ответ человека'
     if decision.action in {'HUMAN_REVIEW', 'ESCALATE', 'MODERATE'}:
@@ -245,7 +285,7 @@ def policy(agent, decision, facts, rules=None):
     if decision.intent in SUPPORT_INTENTS:
         if not agent.support_router or decision.confidence < 0.75:
             return 'REVIEW', 'Проверка обращения в поддержку'
-        decision.reply = support_reply(notice_source_language(agent, decision.language, 'support_text'), agent)
+        decision.reply = support_reply(reply_source_language(agent, decision), agent, general=general_support(decision))
         if not decision.reply:
             return 'REVIEW', 'Нет проверенного ответа поддержки на этом языке'
     else:
@@ -377,8 +417,12 @@ class AIAssistant:
             created_at = agent.created_at
             message = event.message
             text = getattr(message, 'raw_text', None) or getattr(message, 'text', '') or ''
-            command = (SPAM_COMMAND.fullmatch(text.strip()) if agent.training_admin_username
-                       and getattr(message, 'reply_to_msg_id', None) and not getattr(message, 'edit_date', None) else None)
+            command = (SPAM_COMMAND.fullmatch(text.strip())
+                       if getattr(message, 'reply_to_msg_id', None) and not getattr(message, 'edit_date', None) else None)
+            if command is not None:
+                owner = training_admin_owner(agent)
+                if not owner or not owner.training_admin_username:
+                    command = None
             if command is None:
                 decision = self._queue_message(agent, event, collect=collect)
                 if not decision:
@@ -406,10 +450,15 @@ class AIAssistant:
         author = event.sender_id
         target_id = command.reply_to_msg_id
         chat_id = int(agent.chat_id)
-        username, revision = agent.training_admin_username, agent.revision
+        owner = training_admin_owner(agent)
+        if owner is None:
+            return
+        username, revision = owner.training_admin_username, agent.revision
+        training_config = dict(id=owner.id, created_at=owner.created_at, revision=owner.revision,
+                               training_admin_username=username)
         if (not username or agent.mode not in ('AUTO', 'ASSIST') or not (agent.allow_delete and agent.allow_ban)
                 or not agent.chat_id.startswith('-100') or type(author) is not int or author <= 0
-                or getattr(command, 'sender_id', None) != author or agent.training_admin_id not in (None, author)
+                or getattr(command, 'sender_id', None) != author or owner.training_admin_id not in (None, author)
                 or type(target_id) is not int or target_id <= 0
                 or AIDecision.query.filter_by(agent_id=agent.id, moderation_command_id=command.id).first()):
             return
@@ -438,7 +487,12 @@ class AIAssistant:
         if not decision or decision.moderation_command_id is not None or decision.state in (FINAL_STATES - {'SENT'}) | {'ERROR'}:
             return
         sample = spam_learning_sample(target, explanation)
-        agent.training_admin_id = author
+        bound = AIAgent.query.filter_by(**training_config).filter(
+            db.or_(AIAgent.training_admin_id.is_(None), AIAgent.training_admin_id == author)
+        ).update({'training_admin_id': author}, synchronize_session='fetch')
+        if not bound:
+            db.session.rollback()
+            return
         decision.moderation_command_id = command.id
         decision.user_id, decision.agent_revision = str(sender), revision
         decision.created_at, decision.next_analysis_at = datetime.utcnow(), None
@@ -452,7 +506,7 @@ class AIAssistant:
         decision_id = decision.id
         db.session.commit()
         try:
-            await self._execute(decision_id, training_command=(author, sample))
+            await self._execute(decision_id, training_command=(author, sample, training_config))
         except Exception as exc:
             db.session.rollback()
             decision = db.session.get(AIDecision, decision_id)
@@ -698,7 +752,8 @@ class AIAssistant:
                 replied = await asyncio.wait_for(event.get_reply_message(), 10)
                 if replied:
                     reply = dict(text=redact_message_text(replied, 3000),
-                                 message_id=replied.id, is_ai=bool(getattr(replied, 'out', False)))
+                                 message_id=replied.id, is_ai=bool(getattr(replied, 'out', False)),
+                                 same_author=str(getattr(replied, 'sender_id', None)) == user_id)
             db.session.expire_all()
             if decision.state != 'ANALYZING' or decision.analysis_started_at != started:
                 return
@@ -718,20 +773,21 @@ class AIAssistant:
             known_languages = set(LANGUAGE_LABELS)
             preferred_language = memory.language if memory and memory.language in known_languages else agent.fallback_language
             language_hint = has_language_hint(text)
-            promo = short_promo_result(text, preferred_language) if not has_image else None
-            if promo and any(getattr(part, 'fwd_from', None) or message_links(part) for part in parts):
-                promo = None
+            fixed_question = None
+            if not has_image:
+                fixed_question = short_template_result(
+                    text, preferred_language, has_reply=any(getattr(part, 'reply_to_msg_id', None) for part in parts))
+                if fixed_question and any(getattr(part, 'fwd_from', None) or message_links(part) for part in parts):
+                    fixed_question = None
             ping = (not members and addressed and not has_image and not getattr(message, 'reply_to_msg_id', None)
                     and is_address_ping(agent, text, username))
-            handled_locally = promo is not None or ping
+            handled_locally = fixed_question is not None or ping
             part_ids = [part.id for part in parts]
             selected = None
             if handled_locally:
                 window.pop()
-                result = promo or ping_result(preferred_language)
+                result = fixed_question or ping_result(preferred_language)
             else:
-                history = AIMessage.query.filter_by(agent_id=agent.id).filter(AIMessage.message_id.not_in(part_ids)).order_by(AIMessage.created_at.desc()).limit(20).all()
-                user_history = AIMessage.query.filter_by(agent_id=agent.id, user_id=user_id, is_ai=False).filter(AIMessage.message_id.not_in(part_ids)).order_by(AIMessage.created_at.desc()).limit(5).all()
                 stage = 'Поиск пояснений'
                 from ai_memory import select_memory
                 selected = await select_memory(self.manager.app, agent, text, decision=decision)
@@ -755,8 +811,7 @@ class AIAssistant:
                     approved_examples=selected['examples'],
                     moderation_rules=rules,
                     permissions=dict(allow_delete=agent.allow_delete, allow_ban=agent.allow_ban, support_router=agent.support_router),
-                    recent_messages=[dict(text=row.text, is_ai=row.is_ai) for row in reversed(history)],
-                    user_history=[row.text for row in reversed(user_history)], verified_facts=facts,
+                    verified_facts=facts,
                     now=datetime.utcnow().isoformat()), image), 120)
             db.session.expire_all()
             if decision.state != 'ANALYZING' or decision.analysis_started_at != started:
@@ -770,7 +825,9 @@ class AIAssistant:
             if selected is not None:
                 decision.memory_method, decision.memory_example_ids = selected['method'], selected['ids']
             else:
-                decision.model = 'Запрос промокода' if promo else 'Прямое обращение'
+                decision.model = 'Прямое обращение'
+                if fixed_question:
+                    decision.model = 'Запрос промокода' if fixed_question['intent'] == 'SUBSCRIPTION_PROMO_CODE' else fixed_question['reason']
             for key, value in result.items():
                 setattr(decision, key, value)
             decision.language = resolve_message_language(text, decision.language, preferred_language, has_image=has_image)
@@ -948,6 +1005,15 @@ class AIAssistant:
             db.session.commit()
             return decision.state
         facts = verified_facts(agent)
+        training_owner = None
+        training_sample = None
+        if training_command is not None:
+            training_author, training_sample, training_config = training_command
+            training_owner = db.session.query(AIAgent.id).filter_by(**training_config, training_admin_id=training_author)
+            if (candidate != 'DELETE_BAN' or decision.moderation_command_id is None
+                    or not (agent.allow_delete and agent.allow_ban) or training_config['id'] != (agent.shared_agent_id or agent.id)
+                    or training_owner.first() is None):
+                raise AnalysisError('Команда «спам» больше не разрешена')
         if candidate in ('REPLY', 'WARN'):
             if decision.action not in ('REPLY', 'WARN'):
                 raise AnalysisError('Нет подготовленного безопасного ответа')
@@ -963,9 +1029,6 @@ class AIAssistant:
                 state, reason = policy(agent, decision, facts)
                 if state != 'READY':
                     raise AnalysisError(reason)
-            elif (candidate != 'DELETE_BAN' or decision.moderation_command_id is None
-                  or not (agent.allow_delete and agent.allow_ban) or training_command[0] != agent.training_admin_id):
-                raise AnalysisError('Команда «спам» больше не разрешена')
         elif not agent.allow_delete:
             raise AnalysisError('Удаление сообщений не разрешено в настройках')
         memory = AIUserContext.query.filter_by(agent_id=agent.id, user_id=decision.user_id).first()
@@ -983,6 +1046,7 @@ class AIAssistant:
             if decision.intent == 'SUBSCRIPTION_PROMO_CODE':
                 source = subscription_promo_reply('{PROMO_CODE}', source_language)
             shared_template = (decision.intent in SUPPORT_TEMPLATES or decision.intent in SUPPORT_INTENTS
+                               or decision.intent in FIXED_INFO_REPLIES
                                or decision.classification in SENSITIVE)
             configured_scenario = (decision.intent in DEFAULT_SUPPORT_SCENARIOS
                                    and bool(getattr(agent, SUPPORT_TEMPLATES[decision.intent])))
@@ -1025,7 +1089,7 @@ class AIAssistant:
         if candidate in MODERATION_ACTIONS or agent.allowed_sender_usernames:
             role = await self.sender_role(client, int(agent.chat_id), current, decision.user_id, agent.allowed_sender_usernames)
         if training_command is not None:
-            if not await self.training_admin_can_moderate(client, int(agent.chat_id), training_command[0]):
+            if not await self.training_admin_can_moderate(client, int(agent.chat_id), training_author):
                 raise AnalysisError('У автора команды больше нет прав удаления и бана')
             current = await asyncio.wait_for(client.get_messages(int(agent.chat_id), ids=decision.message_id), 10)
             if not current or fingerprint(current) != decision.fingerprint or str(getattr(current, 'sender_id', None)) != decision.user_id:
@@ -1080,6 +1144,8 @@ class AIAssistant:
         query = AIDecision.query.filter_by(id=decision.id).filter(
             AIDecision.state.in_(('READY', 'REVIEW')), AIDecision.agent.has(db.and_(*gate))
         )
+        if training_owner is not None:
+            query = query.filter(training_owner.exists())
         if candidate not in ('DELETE', 'BAN', 'DELETE_BAN') and decision.intent in INFO_INTENTS:
             owner_id = project_settings_owner(agent).id
             query = query.filter(db.exists().where(AIAgent.id == owner_id,
@@ -1110,8 +1176,7 @@ class AIAssistant:
             return 'RUNNING'
         try:
             if candidate == 'DELETE_BAN':
-                sample = training_command[1] if training_command is not None else None
-                return await self._delete_and_ban(client, agent, decision, max_age, sample)
+                return await self._delete_and_ban(client, agent, decision, max_age, training_sample)
             if candidate == 'BAN':
                 await asyncio.wait_for(client.edit_permissions(int(agent.chat_id), int(decision.user_id), view_messages=False), 20)
                 decision.state, decision.result = 'BANNED', 'Участник заблокирован по правилу сообщества. Сообщение отдельно не удалялось'
