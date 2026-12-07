@@ -12,7 +12,7 @@ from telethon.utils import get_peer_id
 
 from ai_dialogue import (DIALOGUE_PAUSE_SECONDS, LOSS_INTENT, LOSS_REPLIES, SOCIAL_INTENTS, current_username, dialogue_history,
                          dialogue_payload, is_address_ping, is_addressed, is_social_dialogue, ping_result)
-from ai_engine import (INFO_INTENTS, SCAM_INTENTS, SUPPORT_INTENTS, WITHDRAWAL_METHOD, AnalysisError, analyze, failure_message,
+from ai_engine import (EXTERNAL_CASINO_REQUEST, INFO_INTENTS, SCAM_INTENTS, SUPPORT_INTENTS, WITHDRAWAL_METHOD, AnalysisError, analyze, failure_message,
                        fingerprint, image_content, redact, redact_message_text, short_template_result, translate_reply)
 from ai_images import generate_picture, image_notice, image_prompt, reserve_image
 from ai_knowledge import ingest, telegram_source, verified_facts, archive
@@ -81,6 +81,10 @@ WITHDRAWAL_METHOD_REPLY = {
 FIXED_INFO_REPLIES = {
     'PROMO_SPINS_WAGERING': (PROMO_SPINS_WAGERING_REPLY, 'Подготовлен ответ об отыгрыше подарочных спинов'),
     WITHDRAWAL_METHOD: (WITHDRAWAL_METHOD_REPLY, 'Подготовлен ответ о способе вывода'),
+    EXTERNAL_CASINO_REQUEST: ({
+        'RUSSIAN': 'Я отвечаю на вопросы по этому проекту. Могу подсказать, где найти его правила и контакты поддержки.',
+        'ENGLISH': 'I can help with questions about this project, including where to find its rules and official support.',
+    }, 'Подготовлен ответ о тематике чата'),
 }
 SENSITIVE = {'PERSONAL_DATA', 'PAYMENT_DATA', 'IDENTITY_DOCUMENT'}
 MODERATION_ACTIONS = frozenset(('DELETE', 'BAN', 'DELETE_BAN'))

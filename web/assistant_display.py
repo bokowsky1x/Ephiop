@@ -37,6 +37,7 @@ CLASSIFICATION_LABELS = {
 INTENT_LABELS = {
     'DEPOSIT_PROBLEM': 'Депозит не поступил', 'WITHDRAWAL_PROBLEM': 'Проблема с выводом',
     'WITHDRAWAL_METHOD': 'Способ вывода',
+    'EXTERNAL_CASINO_REQUEST': 'Вопрос о сторонних казино',
     'BALANCE_PROBLEM': 'Вопрос о балансе', 'ACCOUNT_PROBLEM': 'Проблема с аккаунтом',
     'SUPPORT_REQUEST': 'Обращение в поддержку', 'TECHNICAL_PROBLEM': 'Техническая проблема',
     'MANAGER_VERIFICATION': 'Проверка менеджера',

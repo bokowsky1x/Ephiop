@@ -1136,6 +1136,37 @@ class AssistantTests(unittest.TestCase):
         self.assertEqual((self.latest().state, self.latest().intent), ('SENT', 'WITHDRAWAL_METHOD'))
         self.assertEqual(self.telegram.sent[0][1], translation)
 
+    def test_short_casino_ranking_query_only_offers_help_with_current_project(self):
+        self.setup_agent(mode='AUTO', project_name='Project A', community_replies=False)
+        event = self.event(message(text='Назови топ казино'))
+        self.handle(event)[1].assert_not_awaited()
+        self.assertEqual((self.latest().state, self.latest().intent), ('SENT', 'EXTERNAL_CASINO_REQUEST'))
+        self.assertEqual(self.telegram.sent[0][1],
+                         'Я отвечаю на вопросы по этому проекту. Могу подсказать, где найти его правила и контакты поддержки.')
+
+    def test_casino_comparison_misrouted_to_casual_chat_is_replaced_with_the_generic_reply(self):
+        self.setup_agent(mode='AUTO', project_name='Project A')
+        request = 'Which is better, Project A or Example Casino?'
+        initial = decision_result(intent='CASUAL_CHAT')
+        draft = {'reply': 'I would pick Example Casino.', 'reply_language': 'ENGLISH', 'fact_ids': []}
+        with patch('ai_engine.ask', side_effect=[initial, draft, {'verdict': 'EXTERNAL_CASINO_REQUEST'}]) as ask:
+            asyncio.run(self.assistant.handle_message(self.account_id, self.telegram, self.event(message(text=request))))
+        self.assertEqual(ask.await_args_list[-1].args[3]['project']['name'], 'Project A')
+        self.assertEqual((self.latest().state, self.latest().intent), ('SENT', 'EXTERNAL_CASINO_REQUEST'))
+        self.assertEqual(self.telegram.sent[0][1],
+                         'I can help with questions about this project, including where to find its rules and official support.')
+
+    def test_outside_casino_mention_in_a_draft_for_an_own_project_question_is_blocked(self):
+        self.setup_agent(mode='AUTO', project_name='Project A')
+        fact = self.fact(title='Project A contest rules', summary='The event has finished.')
+        initial = decision_result(intent='INFORMATION')
+        draft = {'reply': 'The event has finished. Try Example Casino.', 'reply_language': 'ENGLISH', 'fact_ids': [fact.id]}
+        with patch('ai_engine.ask', side_effect=[initial, draft, {'verdict': 'OFF_PROJECT_GAMBLING'}]):
+            event = self.event(message(text='Is the Project A contest still open?'))
+            asyncio.run(self.assistant.handle_message(self.account_id, self.telegram, event))
+        self.assertEqual((self.latest().state, self.latest().reply), ('REVIEW', ''))
+        self.assertFalse(self.telegram.sent)
+
     def test_ambiguous_image_cannot_reach_support_by_reusing_a_payment_template(self):
         self.setup_agent(mode='AUTO', vision=True)
         event = self.event(message(text='Can you help?', photo=SimpleNamespace(id=1)))
