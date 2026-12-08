@@ -103,6 +103,7 @@ def replay_snapshot(app, agent, example):
     payload = dict(message=text,
                    reply_to=dict(text=redact_message_text(SimpleNamespace(raw_text=example.reply_context)),
                                  is_ai=False) if example.reply_context else None,
+                   has_reply=bool(example.reply_context),
                    preferred_language='UNKNOWN' if hint else agent.fallback_language, has_user_language_hint=hint,
                    permissions=dict(allow_delete=agent.allow_delete, allow_ban=agent.allow_ban, support_router=agent.support_router),
                    verified_facts=facts, now=datetime.utcnow().isoformat(),

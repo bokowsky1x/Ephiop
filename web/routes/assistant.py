@@ -37,7 +37,7 @@ PROJECT_SETTINGS_FIELDS = tuple(dict.fromkeys((
 )))
 LANGUAGE_FIELDS = ('fallback_language', 'language_profile', 'custom_language', 'language_instructions', 'glossary')
 SETTING_FIELDS = {
-    'settings': ('name', 'mode', 'account_id', 'chat_id', 'channel_id', 'consent', 'vision'),
+    'settings': ('name', 'mode', 'account_id', 'chat_id', 'channel_id', 'additional_channel_ids', 'consent', 'vision'),
     'dialogue': (*CHAT_DIALOGUE_FLAGS, 'dialogue_alias', 'dialogue_persona', 'image_generation_enabled'),
     'moderation': ('allow_delete', 'allow_ban', 'scam_detection', *DELETE_FLAGS, 'block_external_links', 'allowed_links',
                    'training_admin_username', 'project_name', 'project_aliases', 'project_moderation_action',
@@ -142,6 +142,15 @@ def settings(agent, data, *, section=None):
         if (not channel_id.startswith('-100') or len(channel_id) > 20 or channel_id == chat_id
                 or (agent.id and AIAgent.query.filter_by(shared_agent_id=agent.id, chat_id=channel_id).first())):
             raise ValueError('Укажите отдельный официальный канал с ID -100…')
+    if not agent.shared_agent_id:
+        additional = data.get('additional_channel_ids', agent.additional_channel_ids or '')
+        channel_ids = list(dict.fromkeys(value for value in re.split(r'[\s,]+', additional) if value))
+        if len(channel_ids) > 20 or any(not re.fullmatch(r'-100[0-9]{1,16}', value) for value in channel_ids):
+            raise ValueError('Укажите до 20 дополнительных каналов. Каждый ID должен начинаться с -100')
+        if chat_id in channel_ids or (agent.id and channel_ids and AIAgent.query.filter_by(shared_agent_id=agent.id)
+                                     .filter(AIAgent.chat_id.in_(channel_ids)).first()):
+            raise ValueError('В списке официальных каналов должны быть каналы проекта, отдельные от подключённых чатов')
+        agent.additional_channel_ids = '\n'.join(value for value in channel_ids if value != channel_id)
     flags = {flag: data.get(flag) == 'on' for flag in FLAGS}
     flags.update({flag: data.get(flag) == 'on' for flag in DELETE_FLAGS})
     block_external_links = data.get('block_external_links', 'on' if agent.block_external_links else '') == 'on'
@@ -285,13 +294,13 @@ def apply_linked_settings(primary, chat, *, stopping=False, refresh=False):
     invalidate_decisions(chat)
 
 
-def sync_linked_chats(agent, *, stopping=False, source_language_changed=False, training_admin_changed=False):
+def sync_linked_chats(agent, *, stopping=False, source_language_changed=False, shared_policy_changed=False):
     if agent.shared_agent_id:
         return
     for chat in AIAgent.query.filter_by(shared_agent_id=agent.id).all():
         if not stopping or chat.inherit_project_settings:
             apply_linked_settings(agent, chat, stopping=stopping,
-                                  refresh=training_admin_changed or (source_language_changed and chat.inherit_project_settings))
+                                  refresh=shared_policy_changed or (source_language_changed and chat.inherit_project_settings))
 
 
 def review_context(agent_id, query):
@@ -344,10 +353,11 @@ def edit(agent_id):
             if AIDecision.query.filter_by(agent_id=agent.id, state='RUNNING').first():
                 raise ValueError('Дождитесь завершения текущего действия')
             source_language = (agent.fallback_language, agent.custom_language)
-            training_admin = agent.training_admin_username
+            shared_policy = (agent.training_admin_username, agent.channel_id, agent.additional_channel_ids)
             settings(agent, section_settings(agent, section) if section else request.form, section=section or None)
             sync_linked_chats(agent, source_language_changed=source_language != (agent.fallback_language, agent.custom_language),
-                              training_admin_changed=training_admin != agent.training_admin_username)
+                              shared_policy_changed=shared_policy != (
+                                  agent.training_admin_username, agent.channel_id, agent.additional_channel_ids))
             AIDecision.query.filter_by(agent_id=agent.id).filter(AIDecision.state.in_(('READY', 'REVIEW'))).update({'state': 'STALE'}, synchronize_session='fetch')
             db.session.commit()
             flash('Настройки сохранены', 'success')
@@ -408,8 +418,10 @@ def attach_chat(agent_id):
             chat_id = str(int(request.form.get('chat_id', '0')))
         except ValueError:
             raise ValueError('Укажите отрицательный числовой ID чата') from None
-        if int(chat_id) >= 0 or len(chat_id) > 20 or chat_id == primary.channel_id:
+        if int(chat_id) >= 0 or len(chat_id) > 20:
             raise ValueError('Укажите отрицательный числовой ID чата')
+        if chat_id == primary.channel_id or chat_id in primary.additional_channel_ids.splitlines():
+            raise ValueError('Этот ID уже указан как официальный канал проекта')
         language = request.form.get('fallback_language', primary.fallback_language)
         custom_language = request.form.get('custom_language', primary.custom_language).strip() if language == 'CUSTOM' else ''
         if language not in LANGUAGE_LABELS or (language == 'CUSTOM' and not 0 < len(custom_language) <= 80):

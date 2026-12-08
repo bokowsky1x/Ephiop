@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from telethon import errors
 from telethon.utils import get_peer_id
 
-from ai_dialogue import (DIALOGUE_PAUSE_SECONDS, LOSS_INTENT, LOSS_REPLIES, SOCIAL_INTENTS, current_username, dialogue_history,
+from ai_dialogue import (DIALOGUE_PAUSE_SECONDS, LOSS_INTENT, LOSS_REPLIES, SOCIAL_INTENTS, allows_social_reply, current_username, dialogue_history,
                          dialogue_payload, is_address_ping, is_addressed, is_social_dialogue, ping_result)
 from ai_engine import (EXTERNAL_CASINO_REQUEST, INFO_INTENTS, SCAM_INTENTS, SUPPORT_INTENTS, WITHDRAWAL_METHOD, AnalysisError, analyze, failure_message,
                        fingerprint, image_content, redact, redact_message_text, short_template_result, translate_reply)
@@ -19,7 +19,8 @@ from ai_knowledge import ingest, telegram_source, verified_facts, archive
 from ai_links import has_blocked_link, has_payment_receipt_link, message_links
 from ai_locales import (LANGUAGE_LABELS, LANGUAGE_SCRIPTS, NOTICE_LANGUAGES, custom_notice, has_language_hint,
                         locale_payload, matches_language_script, resolve_message_language)
-from ai_moderation import matched_rules, moderation_rules, project_payload, remember_chat_spam, spam_learning_sample
+from ai_moderation import (is_official_channel_post, matched_rules, moderation_rules, project_payload, remember_chat_spam,
+                           spam_learning_sample)
 from ai_queue import (MAX_ACTIVE_CHATS, MAX_AGE, MAX_ATTEMPTS, MAX_IMAGES, collect_message, intake_images, intake_members,
                       intake_reply_claimed, read_intake_members, retry_delay, split_intake)
 from models import Account, AIAgent, AIDecision, AIFact, AIMessage, AIUserContext, db, project_settings_owner
@@ -91,6 +92,7 @@ MODERATION_ACTIONS = frozenset(('DELETE', 'BAN', 'DELETE_BAN'))
 PROTECTED_SENDER_ROLES = frozenset(('OWNER', 'ADMIN', 'MODERATOR', 'ANONYMOUS_ADMIN', 'OWN_ACCOUNT', 'ALLOWLISTED'))
 STAFF_REVIEW = 'Автор имеет права управления чатом. Действие передано на ручную проверку'
 ALLOWLISTED_RESULT = 'Автор в белом списке этого чата'
+OFFICIAL_POST_RESULT = 'Публикация официального канала проекта'
 SPAM_COMMAND = re.compile(r'(?:спам|/?spam)(?:\s*:\s*(.{1,300}))?', re.I)
 FINAL_STATES = {'SENT', 'DELETED', 'BANNED', 'DELETED_BANNED', 'PARTIAL', 'UNCERTAIN', 'RUNNING'}
 logger = logging.getLogger(__name__)
@@ -98,45 +100,59 @@ DELETE_FLAGS = {'PERSONAL_DATA': 'delete_personal_data', 'PAYMENT_DATA': 'delete
                 'IDENTITY_DOCUMENT': 'delete_identity_documents'}
 
 
-def _legacy_support_reply(language):
-    texts = {
-        'AMHARIC': 'የክፍያ ወይም የአካውንት ሁኔታን ማረጋገጥ አልችልም። በኦፊሴላዊው ድረ ገጽ ያለውን ድጋፍ ያነጋግሩ፦ support@betjam.com',
-        'OROMO': 'Haala kaffaltii yookaan akkaawuntii keessanii mirkaneessuu hin danda\'u. Deeggarsa marsariitii rasmii qunnamaa: support@betjam.com',
-        'AMHARIC_LATIN': 'Ye payment weyim account status maregageT alchilm. Be official website yalew support anegagru: support@betjam.com',
-    }
-    return texts.get(language, 'I cannot check payment or account status. Please contact support through the official website or support@betjam.com.')
+SUPPORT_CHANNELS = {
+    'ENGLISH': (
+        'Please use the live support chat on the official website.',
+        'You can also email official support at {email}.',
+    ),
+    'RUSSIAN': (
+        'Напишите в онлайн-чат поддержки на официальном сайте.',
+        'Также можно написать на официальную почту поддержки {email}.',
+    ),
+    'ARABIC': (
+        'يرجى التواصل مع الدعم عبر الدردشة المباشرة على الموقع الرسمي.',
+        'يمكنك أيضًا مراسلة الدعم الرسمي عبر البريد الإلكتروني {email}.',
+    ),
+    'AMHARIC': (
+        'በኦፊሴላዊው ድረ ገጽ ላይ ባለው የቀጥታ ቻት ድጋፍን ያነጋግሩ።',
+        'ወይም ወደ ኦፊሴላዊው የድጋፍ ኢሜይል {email} ይጻፉ።',
+    ),
+    'OROMO': (
+        'Deeggarsa karaa chaatii kallattii marsariitii rasmii qunnamaa.',
+        'Yookaan imeelii deeggarsa rasmii {email} irratti barreessaa.',
+    ),
+    'AMHARIC_LATIN': (
+        'Be official website lay yalew live chat bemetekem support anegagru.',
+        'Weyim wede official support email {email} tsafu.',
+    ),
+}
+SUPPORT_STATUS_NOTICES = {
+    'ENGLISH': 'I cannot check payment or account status.',
+    'RUSSIAN': 'Я не могу проверить статус платежа или аккаунта.',
+    'ARABIC': 'لا يمكنني التحقق من حالة الدفعة أو الحساب.',
+    'AMHARIC': 'የክፍያ ወይም የአካውንት ሁኔታን ማረጋገጥ አልችልም።',
+    'OROMO': "Haala kaffaltii yookaan akkaawuntii keessanii mirkaneessuu hin danda'u.",
+    'AMHARIC_LATIN': 'Ye payment weyim account status maregageT alchilm.',
+}
 
 
-def _legacy_privacy_warning(language, payment=False, support=True):
-    warning = {'AMHARIC': 'እባክዎ የግል ወይም የክፍያ መረጃ ያለባቸውን ስክሪንሾቶች በዚህ ቻት አይላኩ።',
+def _legacy_privacy_warning(language):
+    return {'AMHARIC': 'እባክዎ የግል ወይም የክፍያ መረጃ ያለባቸውን ስክሪንሾቶች በዚህ ቻት አይላኩ።',
             'OROMO': 'Odeeffannoo dhuunfaa yookaan kaffaltii chaatii uummataa keessatti hin qoodinaa.',
             'AMHARIC_LATIN': 'Ye gil weyim ye payment mereja be public chat wist ayasayU.'}.get(
                 language, 'Do not publish personal or payment details in the public chat. Never send money or credentials to people claiming to be support.')
-    if payment and support:
-        contact = {'AMHARIC': 'በገንዘብ ማስገባት ላይ ችግር ካለብዎ፣ ወደ support@betjam.com ይጻፉ።',
-                   'OROMO': 'Rakkoo maallaqa galchuu yoo qabaattan, support@betjam.com irratti barreessaa.',
-                   'AMHARIC_LATIN': 'Birr masgebat lay chigir kale, wede support@betjam.com tsafu.'}.get(
-                       language, 'For a deposit problem, email support@betjam.com.')
-        warning += ' ' + contact
-    return warning
 
 
 def support_reply(language, agent=None, *, general=False):
     custom = custom_notice(agent, language, 'support_text')
     contact = agent.support_contact if agent else 'support@betjam.com'
-    if custom:
-        return custom + (' ' + contact if contact else '')
-    if general:
-        text = 'Обратитесь в официальную службу поддержки.' if language == 'RUSSIAN' else 'Please contact official support.'
-        return text + (' ' + contact if contact else '')
-    if language not in NOTICE_LANGUAGES:
-        return ''
-    if language == 'RUSSIAN':
-        text = 'Я не могу проверить статус платежа или аккаунта. Обратитесь в официальную поддержку.'
-        return text + (' ' + contact if contact else '')
-    if language == 'ENGLISH' and agent and agent.language_profile == 'general':
-        return 'I cannot check payment or account status. Please contact official support.' + (' ' + contact if contact else '')
-    return _legacy_support_reply(language).replace('support@betjam.com', contact or '').rstrip(': .') + '.'
+    live_chat, email = SUPPORT_CHANNELS.get(language, SUPPORT_CHANNELS['ENGLISH'])
+    intro = custom or ('' if general else SUPPORT_STATUS_NOTICES.get(language, SUPPORT_STATUS_NOTICES['ENGLISH']))
+    if contact and contact in intro:
+        return f'{intro} {live_chat}'
+    if contact and not contact.lower().startswith('https://'):
+        return ' '.join(filter(None, (intro, live_chat, email.format(email=contact))))
+    return ' '.join(filter(None, (intro, live_chat, contact)))
 
 
 def privacy_warning(language, payment=False, support=True, agent=None):
@@ -146,16 +162,11 @@ def privacy_warning(language, payment=False, support=True, agent=None):
     elif language == 'RUSSIAN':
         warning = 'Не публикуйте персональные или платёжные данные в общем чате. Никому не передавайте пароли и коды.'
     elif language in NOTICE_LANGUAGES:
-        # Preserve existing notices for already configured Ethiopian communities.
-        if not agent or (agent.language_profile == 'ethiopia' and agent.support_contact == 'support@betjam.com' and not agent.support_text):
-            return _legacy_privacy_warning(language, payment, support)
-        warning = _legacy_privacy_warning(language, False, False)
+        warning = _legacy_privacy_warning(language)
     else:
         return ''
     if payment and support:
-        contact = support_reply(language, agent)
-        if contact:
-            warning += ' ' + contact
+        warning += ' ' + support_reply(language, agent, general=True)
     return warning
 
 
@@ -195,8 +206,8 @@ def reply_source_language(agent, decision):
     if decision.classification in SENSITIVE:
         return warning_language(agent, decision.language, decision.classification)
     if decision.intent in SUPPORT_INTENTS:
-        if general_support(decision) and not project_settings_owner(agent).support_text:
-            return 'RUSSIAN' if decision.language == 'RUSSIAN' else 'ENGLISH'
+        if decision.language in SUPPORT_CHANNELS and not project_settings_owner(agent).support_text:
+            return decision.language
         return notice_source_language(agent, decision.language, 'support_text')
     if decision.model == 'Прямое обращение' and decision.language not in NOTICE_LANGUAGES:
         return 'ENGLISH'
@@ -217,6 +228,10 @@ def policy(agent, decision, facts, rules=None):
                 not agent.allow_delete or not getattr(agent, DELETE_FLAGS[decision.classification])
                 or (getattr(decision, 'payment_record', False) and decision.confidence < agent.vision_confidence)):
             decision.action = 'WARN'
+    if (decision.intent in SOCIAL_INTENTS and decision.action in ('REPLY', 'WARN')
+            and not allows_social_reply(decision.intent, addressed=is_social_dialogue(agent, decision),
+                                        greetings=agent.community_replies, has_reply=getattr(decision, 'has_reply', False))):
+        return 'IGNORED', 'Реплика не требует ответа ассистента'
     if decision.action in ('REPLY', 'WARN') and decision.language not in LANGUAGE_LABELS:
         return 'REVIEW', 'Язык текущего сообщения не удалось определить'
     template_field = SUPPORT_TEMPLATES.get(decision.intent)
@@ -306,10 +321,7 @@ def policy(agent, decision, facts, rules=None):
             decision.reply = privacy_warning(decision.language, agent=agent)
             if not decision.reply:
                 return 'REVIEW', 'Нет проверенного предупреждения на этом языке'
-        elif decision.intent in SOCIAL_INTENTS:
-            if not agent.community_replies and not is_social_dialogue(agent, decision):
-                return 'IGNORED', 'Ответы на беседу отключены'
-        else:
+        elif decision.intent not in SOCIAL_INTENTS:
             return 'REVIEW', 'Категория требует проверки'
     return 'READY', 'Ответ подготовлен'
 
@@ -317,6 +329,12 @@ def policy(agent, decision, facts, rules=None):
 def subscription_promo_reply(code, language):
     template = SUBSCRIPTION_PROMO_REPLIES.get(language, SUBSCRIPTION_PROMO_REPLIES['ENGLISH'])
     return template.format(code=code)
+
+
+def remember_assistant_message(agent, decision, sent, text=''):
+    if type(getattr(sent, 'id', None)) is int:
+        db.session.add(AIMessage(agent_id=agent.id, message_id=sent.id, user_id=decision.user_id,
+                                 text=redact(text), fingerprint=fingerprint(sent), is_ai=True))
 
 
 class AIAssistant:
@@ -416,6 +434,8 @@ class AIAssistant:
                 return True
             owned_ids = {getattr(value, '_self_id', None) for value in self.manager.clients.values()}
             if getattr(event, 'sender_id', None) in owned_ids - {None}:
+                return True
+            if is_official_channel_post(agent, event.message, getattr(event, 'sender_id', None)):
                 return True
             agent_id = agent.id
             created_at = agent.created_at
@@ -703,7 +723,7 @@ class AIAssistant:
                 image_count = int(has_image) + sum(row.has_image for row in members)
                 if (extra is None or any(row.state != 'QUEUED' for row in members)
                         or (image_count and not agent.vision) or image_count > MAX_IMAGES
-                        or any(has_blocked_link(agent, part) for part in (message, *extra))):
+                        or any(has_blocked_link(agent, part) or is_official_channel_post(agent, part) for part in (message, *extra))):
                     split_intake(decision, members)
                     return
                 parts = sorted([message, *extra], key=lambda part: part.id)
@@ -712,6 +732,11 @@ class AIAssistant:
                     split_intake(decision, members)
                     return
                 has_image = bool(image_count)
+            if is_official_channel_post(agent, message):
+                window.pop()
+                decision.action, decision.state, decision.result = 'IGNORE', 'IGNORED', OFFICIAL_POST_RESULT
+                db.session.commit()
+                return
             blocked_link = has_blocked_link(agent, message)
             receipt_link = any(has_payment_receipt_link(part) for part in parts) and not blocked_link
             sender_role = await self.sender_role(client, int(agent.chat_id), message, user_id, agent.allowed_sender_usernames)
@@ -755,8 +780,12 @@ class AIAssistant:
                 stage = 'Чтение сообщения, на которое ответили'
                 replied = await asyncio.wait_for(event.get_reply_message(), 10)
                 if replied:
+                    reply_chat_id = getattr(replied, 'chat_id', None)
+                    ai_reply = bool(getattr(replied, 'out', False) and (reply_chat_id is None or str(reply_chat_id) == agent.chat_id)
+                                    and AIMessage.query.filter_by(
+                        agent_id=agent.id, message_id=replied.id, is_ai=True).first())
                     reply = dict(text=redact_message_text(replied, 3000),
-                                 message_id=replied.id, is_ai=bool(getattr(replied, 'out', False)),
+                                 message_id=replied.id, is_ai=ai_reply,
                                  same_author=str(getattr(replied, 'sender_id', None)) == user_id)
             db.session.expire_all()
             if decision.state != 'ANALYZING' or decision.analysis_started_at != started:
@@ -767,7 +796,7 @@ class AIAssistant:
                 return
             username = await current_username(client, text) if agent.dialogue_enabled else ''
             addressed = any(is_addressed(agent, part, getattr(part, 'raw_text', None) or getattr(part, 'text', '') or '',
-                                         reply, username) for part in parts)
+                                         reply, username, getattr(client, '_self_id', None)) for part in parts)
             image_requested = bool(addressed and agent.mode == 'AUTO' and agent.image_generation_enabled and not has_image and
                                    image_prompt(getattr(message, 'raw_text', None) or text, agent.dialogue_alias, username))
             dialogue = dialogue_payload(agent, addressed,
@@ -804,7 +833,7 @@ class AIAssistant:
                     return
                 stage = 'Анализ OpenAI'
                 rules = moderation_rules(agent.id, text)
-                result = await asyncio.wait_for(analyze(self.manager.app, dict(message=text, reply_to=reply,
+                result = await asyncio.wait_for(analyze(self.manager.app, dict(message=text, reply_to=reply, has_reply=decision.has_reply,
                     **({'message_part_count': len(parts)} if members else {}),
                     **({'has_payment_receipt_link': True} if receipt_link else {}),
                     message_edited=decision.telegram_edit_at is not None,
@@ -954,6 +983,12 @@ class AIAssistant:
                 intent=decision.intent, agent_revision=decision.agent_revision, state='SENT').filter(
                 AIDecision.completed_at >= now - timedelta(seconds=agent.user_cooldown)).first()
             return 'Промокод уже отправлен этому участнику' if recent_promo else None
+        if decision.intent in SUPPORT_INTENTS:
+            recent_support = AIDecision.query.filter_by(agent_id=agent.id, user_id=decision.user_id,
+                agent_revision=decision.agent_revision, state='SENT').filter(
+                AIDecision.intent.in_(SUPPORT_INTENTS),
+                AIDecision.completed_at >= now - timedelta(seconds=agent.user_cooldown)).first()
+            return 'Контакты поддержки уже отправлены этому участнику' if recent_support else None
         if decision.intent == 'GREETING' and memory.greeted:
             return 'Приветствие уже отправлено'
         direct = is_social_dialogue(agent, decision)
@@ -1046,6 +1081,9 @@ class AIAssistant:
                 db.session.commit()
                 return decision.state
             source_language = reply_source_language(agent, decision)
+            if source_language not in SUPPORT_CHANNELS and (
+                    decision.intent in SUPPORT_INTENTS or (decision.classification == 'PAYMENT_DATA' and agent.support_router)):
+                source_language = 'MIXED'
             source = decision.reply
             if decision.intent == 'SUBSCRIPTION_PROMO_CODE':
                 source = subscription_promo_reply('{PROMO_CODE}', source_language)
@@ -1059,6 +1097,10 @@ class AIAssistant:
         current = await asyncio.wait_for(client.get_messages(int(agent.chat_id), ids=decision.message_id), 10)
         if not current or fingerprint(current) != decision.fingerprint or getattr(current, 'out', False):
             decision.state, decision.result = 'STALE', 'Сообщение изменено или удалено'
+            db.session.commit()
+            return decision.state
+        if is_official_channel_post(agent, current):
+            decision.action, decision.state, decision.result = 'IGNORE', 'IGNORED', OFFICIAL_POST_RESULT
             db.session.commit()
             return decision.state
         if decision.blocked_link and (candidate != 'DELETE' or not has_blocked_link(agent, current)):
@@ -1196,12 +1238,15 @@ class AIAssistant:
                                                   support=agent.support_router, agent=agent)
                         if not warning:
                             raise AnalysisError('Нет проверенного предупреждения на этом языке')
+                        if decision.classification == 'PAYMENT_DATA' and agent.support_router and source_language not in SUPPORT_CHANNELS:
+                            source_language = 'MIXED'
                         warning = await self.localize_reply(agent, warning, source_language, decision.language, shared_template=True)
                         if decision.intake_id is not None:
                             decision.intake_reply_claimed = True
                             db.session.commit()
-                        await asyncio.wait_for(client.send_message(int(agent.chat_id), warning, reply_to=decision.message_id,
-                                                                  parse_mode=None, link_preview=False), 15)
+                        sent = await asyncio.wait_for(client.send_message(int(agent.chat_id), warning, reply_to=decision.message_id,
+                                                                         parse_mode=None, link_preview=False), 15)
+                        remember_assistant_message(agent, decision, sent, warning)
                         agent.last_reply_at = memory.last_reply_at = datetime.utcnow()
                         memory.language, memory.last_intent = decision.language, decision.intent
                         warning_result = '; предупреждение отправлено ответом на исходное сообщение'
@@ -1246,8 +1291,7 @@ class AIAssistant:
                 memory.language, memory.last_intent = decision.language, decision.intent
                 if decision.intent == 'GREETING':
                     memory.greeted = True
-                db.session.add(AIMessage(agent_id=agent.id, message_id=sent.id, user_id=decision.user_id, text=redact(reply),
-                                         fingerprint=fingerprint(sent), is_ai=True))
+                remember_assistant_message(agent, decision, sent, reply)
             decision.completed_at = datetime.utcnow()
             db.session.commit()
         except asyncio.CancelledError:
@@ -1291,7 +1335,8 @@ class AIAssistant:
                     decision.state, decision.result = 'STALE', 'Отправка отменена: сообщение или настройки изменились'
                     return
                 upload_started = True
-                await asyncio.wait_for(client.send_file(chat_id, picture, reply_to=message_id), 30)
+                sent = await asyncio.wait_for(client.send_file(chat_id, picture, reply_to=message_id), 30)
+                remember_assistant_message(agent, decision, sent)
                 decision.state, decision.result = 'SENT', 'Изображение сгенерировано и отправлено'
                 agent.last_reply_at = datetime.utcnow()
             except asyncio.CancelledError:
@@ -1391,6 +1436,10 @@ class AIAssistant:
         with self.manager.app.app_context():
             agents = AIAgent.query.filter_by(account_id=account_id, channel_id=str(event.chat_id),
                                             consent=True, inherit_project_settings=False).filter(AIAgent.mode != 'OFF').all()
+            if not agents and getattr(event.message, 'post', False):
+                projects = AIAgent.query.filter_by(account_id=account_id, shared_agent_id=None, consent=True).filter(
+                    AIAgent.mode != 'OFF', AIAgent.additional_channel_ids != '').all()
+                return any(str(event.chat_id) in project.additional_channel_ids.splitlines() for project in projects)
             targets = [(agent.id, agent.created_at) for agent in agents]
             for agent_id, created_at in targets:
                 async with self.locks[agent_id]:

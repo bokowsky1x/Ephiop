@@ -15,7 +15,7 @@
 {% if creating or tab == 'settings' %}
 <div class="row g-3">
   {% if agent and agent.shared_agent_id %}
-  <div class="col-12 small">Имя и аккаунт используются из <a href="{{ url_for('assistant.edit', agent_id=primary_agent.id, tab='settings') }}">подключения основного агента</a>.</div>
+  <div class="col-12 small">Имя, аккаунт и список дополнительных каналов используются из <a href="{{ url_for('assistant.edit', agent_id=primary_agent.id, tab='settings') }}">подключения основного агента</a>.</div>
   {% else %}
   <div class="col-md-6"><label class="form-label" for="agent-name">Название</label><input id="agent-name" name="name" class="form-control" maxlength="100" value="{{ agent.name if agent else '' }}" required></div>
   <div class="col-md-6"><label class="form-label" for="agent-account">Аккаунт</label><select id="agent-account" name="account_id" class="form-select" required><option value="">Выберите аккаунт</option>{% for account in accounts %}<option value="{{ account.id }}" {{ 'selected' if agent and agent.account_id == account.id else '' }}>{{ account.name }} (#{{ account.id }})</option>{% endfor %}</select></div>
@@ -23,6 +23,13 @@
   <div class="col-md-4"><label class="form-label" for="agent-chat">ID чата</label><input id="agent-chat" name="chat_id" class="form-control" value="{{ agent.chat_id if agent else '' }}" placeholder="-100…" pattern="-\d+" required {{ 'readonly' if agent else '' }}></div>
   <div class="col-md-4"><label class="form-label" for="agent-channel">ID официального канала</label><input id="agent-channel" name="channel_id" class="form-control" value="{{ agent.channel_id if agent else '' }}" placeholder="-100…" pattern="-100\d+"></div>
   <div class="col-md-4"><label class="form-label" for="agent-mode">Режим</label><select id="agent-mode" name="mode" class="form-select">{% for mode in modes %}<option value="{{ mode }}" {{ 'selected' if (agent and agent.mode == mode) or (not agent and mode == 'OFF') else '' }}>{{ mode_labels[mode] }}</option>{% endfor %}</select></div>
+  {% if creating or not agent.shared_agent_id %}
+  <div class="col-12">
+    <label class="form-label" for="agent-additional-channels">Дополнительные официальные каналы</label>
+    <textarea id="agent-additional-channels" name="additional_channel_ids" class="form-control" rows="3" maxlength="450" aria-describedby="agent-additional-channels-help" placeholder="-1001234567890">{{ agent.additional_channel_ids if agent else '' }}</textarea>
+    <div class="form-text" id="agent-additional-channels-help">По одному ID с -100 на строку. Ассистент пропускает публикации этих каналов и их пересылки во всех чатах проекта.</div>
+  </div>
+  {% endif %}
 </div>
 <div class="form-check mt-3">
   <input class="form-check-input" type="checkbox" id="agent-auto-confirm" name="auto_confirm" {{ 'checked' if agent and agent.mode == 'AUTO' else '' }}>
@@ -47,7 +54,8 @@
   <p class="form-text">Включите, чтобы изменить настройки ответов в этом чате. По умолчанию используются <a href="{{ url_for('assistant.edit', agent_id=primary_agent.id, tab='dialogue') }}">настройки основного агента</a>.</p>
   {% endif %}
   {{ option('dialogue_enabled', 'Вести диалог при прямом обращении') }}
-  {{ option('community_replies', 'Приветствовать и отвечать в общей беседе') }}
+  {{ option('community_replies', 'Отвечать на общие приветствия') }}
+  <div class="form-text">Для обычной беседы нужно прямое обращение. На явные вопросы по проекту и обращения в поддержку агент отвечает и без упоминания.</div>
   {{ option('loss_replies', 'Отвечать на разговоры о проигрышах без прямого обращения') }}
   {{ option('receipt_recheck', 'Дополнительно проверять изображения на платёжные чеки') }}
   <div class="form-text">Для повторной проверки нужны анализ изображений и направление в поддержку. Это дополнительный запрос к OpenAI.</div>

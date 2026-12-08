@@ -104,7 +104,7 @@ class ExampleTests(unittest.TestCase):
         decision = SimpleNamespace(**helpers.decision_result(language='SPANISH', intent='DEPOSIT_PROBLEM'), has_image=False)
         state, _ = policy(self.agent, decision, [])
         self.assertEqual(state, 'READY')
-        self.assertIn('официальную поддержку', decision.reply)
+        self.assertIn('онлайн-чат поддержки на официальном сайте', decision.reply)
 
     def test_save_requires_anonymization_and_valid_labels(self):
         self.add(anonymized='')

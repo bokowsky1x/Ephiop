@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from PIL import Image
+from telethon.tl.types import MessageEntityBlockquote, MessageEntityMentionName, PeerChannel
 
 import test_features as fixtures
 from ai_assistant import AIAssistant, WITHDRAWAL_METHOD_REPLY, policy
@@ -696,7 +697,7 @@ class AssistantTests(unittest.TestCase):
         ])
         self.assertEqual(self.latest().state, 'SENT')
         self.assertEqual(self.telegram.sent[-1][2]['reply_to'], 1003)
-        self.handle(self.event(message(1004, 'И надолго?', mentioned=True)), response)
+        self.handle(self.event(message(1004, 'Бендер, и надолго?', entities=[MessageEntityMentionName(0, 6, 777)])), response)
         self.assertEqual(self.latest().state, 'IGNORED')
         self.assertEqual(len(self.telegram.sent), 2)
 
@@ -719,6 +720,27 @@ class AssistantTests(unittest.TestCase):
         self.assertTrue(analyze.call_args.args[1]['addressed_to_agent'])
         self.assertEqual(analyze.call_args.args[1]['dialogue_name'], 'Арни')
         self.assertEqual(self.latest().state, 'SENT')
+
+    def test_conversation_and_reply_to_scheduled_post_do_not_address_the_agent(self):
+        self.setup_agent(mode='AUTO', community_replies=True, dialogue_enabled=True, dialogue_alias='Арни')
+        self.telegram.get_me = AsyncMock(return_value=SimpleNamespace(username='RetroAgent'))
+        quoted_handle = '@RetroAgent'
+        scheduled_reply = self.event(message(4, 'Какая новость!', reply_to_msg_id=90, mentioned=True))
+        scheduled_reply.get_reply_message.return_value = message(90, 'Пост по расписанию', out=True)
+        events = (
+            self.event(message(1, 'Арни сегодня молчит, а что думаете вы?')),
+            self.event(message(2, 'Ссылка в справке https://example.org/@RetroAgent')),
+            self.event(message(3, quoted_handle + '\nКто это сказал?',
+                               entities=[MessageEntityBlockquote(0, len(quoted_handle))])),
+            scheduled_reply,
+        )
+        for event in events:
+            with patch('ai_engine.ask', return_value=decision_result(intent='CASUAL_CHAT')) as ask:
+                asyncio.run(self.assistant.handle_message(self.account_id, self.telegram, event))
+            ask.assert_awaited_once()
+            self.assertFalse(ask.call_args.args[3]['addressed_to_agent'])
+            self.assertEqual(self.latest().state, 'IGNORED')
+        self.assertFalse(self.telegram.sent)
 
     def test_different_accounts_chats_and_channels_keep_separate_context(self):
         self.setup_agent(mode='OBSERVE', dialogue_enabled=True, dialogue_alias='Арни', project_name='Project One',
@@ -886,9 +908,44 @@ class AssistantTests(unittest.TestCase):
         db.session.expire_all()
         self.assertEqual(second.mode, 'OFF')
 
+    def test_official_channels_set_on_the_primary_agent_are_ignored_in_an_existing_linked_chat(self):
+        self.setup_agent(mode='AUTO', block_external_links=True, allow_delete=True)
+        path = f'/assistant/{self.agent.id}'
+        form = dict(csrf_token=self.csrf, agent_created_at=self.agent_created_at,
+                    agent_revision=str(self.agent.revision))
+        self.client.post(path + '/chats', data={**form, 'chat_id': '-100777'})
+        child = AIAgent.query.filter_by(shared_agent_id=self.agent.id).one()
+        channel_a, channel_b = '-1001234567890', '-1001234567891'
+        form.update(section='settings', mode='AUTO', consent='on', auto_confirm='on')
+        self.client.post(path, data={**form, 'additional_channel_ids': child.chat_id})
+        db.session.expire_all()
+        self.assertEqual(self.agent.additional_channel_ids, '')
+        saved = self.client.post(path, data={**form,
+            'additional_channel_ids': f'{channel_a}\r\n{channel_b}\n{channel_a}'})
+        self.assertTrue(saved.location.endswith('?tab=settings'))
+        db.session.expire_all()
+        self.assertEqual(self.agent.additional_channel_ids.splitlines(), [channel_a, channel_b])
+        self.assertEqual(child.additional_channel_ids, '')
+
+        published = message(1, 'Official update https://external.example', sender_id=int(channel_a))
+        forwarded = message(2, 'Official video', fwd_from=SimpleNamespace(from_id=PeerChannel(1234567891)),
+                            photo=SimpleNamespace(id=123))
+        for post, author in ((published, int(channel_a)), (forwarded, 33)):
+            handled, model = self.handle(self.event(post, user_id=author, chat_id=-100777))
+            self.assertTrue(handled)
+            model.assert_not_awaited()
+        self.assertFalse(AIDecision.query.count())
+        self.assertFalse(self.telegram.sent or self.telegram.deleted)
+
+        question = self.event(message(3, 'My withdrawal has failed.', reply_to_msg_id=2), user_id=33, chat_id=-100777)
+        question.get_reply_message.return_value = forwarded
+        self.handle(question, decision_result(intent='WITHDRAWAL_PROBLEM', reply=''))
+        self.assertEqual(self.latest().state, 'SENT')
+        self.assertEqual(self.telegram.sent[0][2]['reply_to'], 3)
+
     def test_addressed_deposit_problem_still_uses_verified_support_reply(self):
         self.setup_agent(mode='AUTO', dialogue_enabled=True, dialogue_persona='Болтливый робот')
-        _, ai = self.handle(self.event(message(1, 'Депозит не пришёл', mentioned=True)),
+        _, ai = self.handle(self.event(message(1, 'Арни, депозит не пришёл', entities=[MessageEntityMentionName(0, 4, 777)])),
                             decision_result(intent='DEPOSIT_PROBLEM', reply='The deposit is approved.'))
         self.assertTrue(ai.call_args.args[1]['addressed_to_agent'])
         self.assertIn('support@betjam.com', self.telegram.sent[0][1])
@@ -900,7 +957,7 @@ class AssistantTests(unittest.TestCase):
         db.session.add(AIMessage(agent_id=self.agent.id, message_id=1, user_id='22', is_ai=True,
                                  fingerprint='prior', text='Claro, estou aqui.'))
         db.session.commit()
-        current = 'Could you answer in English, please?'
+        current = 'Arni, could you answer in English, please?'
         draft = 'Claro, podemos conversar.'
         response = decision_result(language='PORTUGUESE', intent='CASUAL_CHAT', reply=draft)
         async def ask(app, name, instructions, payload, schema, image=None):
@@ -925,7 +982,7 @@ class AssistantTests(unittest.TestCase):
             self.assertEqual(payload['target_language'], 'Английский')
             return {'text': 'Of course, we can chat.'}
         with patch('ai_engine.ask', side_effect=ask):
-            event = self.event(message(2, current, mentioned=True))
+            event = self.event(message(2, current, entities=[MessageEntityMentionName(0, 4, 777)]))
             asyncio.run(self.assistant.handle_message(self.account_id, self.telegram, event))
         db.session.expire_all()
         self.assertEqual((self.latest().state, self.latest().language), ('SENT', 'ENGLISH'))
@@ -1109,7 +1166,9 @@ class AssistantTests(unittest.TestCase):
             event = self.event(message(text='I cannot sign in to my account.'))
             asyncio.run(self.assistant.handle_message(self.account_id, self.telegram, event))
         self.assertEqual((self.latest().state, self.latest().intent), ('SENT', 'ACCOUNT_PROBLEM'))
-        self.assertEqual(self.telegram.sent[0][1], 'Please contact official support. support@betjam.com')
+        self.assertEqual(self.telegram.sent[0][1],
+                         'Please use the live support chat on the official website. '
+                         'You can also email official support at support@betjam.com.')
 
     def test_short_withdrawal_question_uses_the_approved_answer_without_bonus_context(self):
         self.setup_agent(mode='AUTO', fallback_language='AMHARIC', community_replies=False,
@@ -1145,8 +1204,8 @@ class AssistantTests(unittest.TestCase):
                          'Я отвечаю на вопросы по этому проекту. Могу подсказать, где найти его правила и контакты поддержки.')
 
     def test_casino_comparison_misrouted_to_casual_chat_is_replaced_with_the_generic_reply(self):
-        self.setup_agent(mode='AUTO', project_name='Project A')
-        request = 'Which is better, Project A or Example Casino?'
+        self.setup_agent(mode='AUTO', project_name='Project A', dialogue_enabled=True, dialogue_alias='Arni')
+        request = 'Arni, which is better, Project A or Example Casino?'
         initial = decision_result(intent='CASUAL_CHAT')
         draft = {'reply': 'I would pick Example Casino.', 'reply_language': 'ENGLISH', 'fact_ids': []}
         with patch('ai_engine.ask', side_effect=[initial, draft, {'verdict': 'EXTERNAL_CASINO_REQUEST'}]) as ask:
@@ -1492,10 +1551,11 @@ class AssistantTests(unittest.TestCase):
         self.assertFalse(self.telegram.sent)
 
     def test_user_and_chat_cooldowns_do_not_remove_sensitive_messages_policy(self):
-        self.setup_agent(mode='AUTO')
-        self.handle(result=decision_result(intent='FOOTBALL_DISCUSSION'))
-        self.handle(self.event(message(2, 'Question')), decision_result(intent='CASUAL_CHAT'))
+        self.setup_agent(mode='AUTO', dialogue_enabled=True, dialogue_alias='Арни')
+        self.handle(result=decision_result(intent='GREETING'))
+        self.handle(self.event(message(2, 'Арни, как дела?')), decision_result(intent='CASUAL_CHAT'))
         self.assertEqual(self.latest().state, 'IGNORED')
+        self.assertIn('Пауза между ответами', self.latest().result)
         self.assertEqual(len(self.telegram.sent), 1)
 
     def test_deleted_closing_post_invalidates_linked_source(self):

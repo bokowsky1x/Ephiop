@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 from openai import APIConnectionError, APIStatusError
 from telethon import errors
+from telethon.tl.types import PeerChannel
 
 from ai_engine import AnalysisError
 from ai_queue import MAX_AGE, queue_status, recover_analysis, retry_delay
@@ -98,6 +99,38 @@ class QueueTests(unittest.TestCase):
                          ['SENT', 'IGNORED', 'IGNORED', 'IGNORED'])
         self.drain(result).assert_not_awaited()
 
+    def test_withdrawal_problem_after_greeting_gets_one_arabic_support_reply(self):
+        self.setup_agent(mode='AUTO', fallback_language='ARABIC', language_profile='general',
+                         support_contact='help@example.org')
+        self.handle(self.event(message(1, 'السلام عليكم')),
+                    decision_result(language='ARABIC', reply='وعليكم السلام، كيف يمكنني مساعدتك؟'))
+        self.assertEqual(self.latest().state, 'SENT')
+
+        self.receive(
+            self.event(message(2, 'أودعت للتو وأحاول سحب أموالي، لكنني لا أستطيع.')),
+            self.event(message(3, 'الوكيل يرفض إجراء السحب.')),
+            self.event(message(4, 'لا أعرف كيف أسحب بدون وكيل.')),
+        )
+        result = decision_result(language='ARABIC', intent='WITHDRAWAL_PROBLEM', reply='')
+        with patch('ai_engine.ask', side_effect=[result, {'intent': 'WITHDRAWAL_PROBLEM'}]) as ask:
+            asyncio.run(self.assistant.process_queue())
+        db.session.expire_all()
+        self.assertEqual([call.args[1] for call in ask.await_args_list], ['community_decision', 'support_topic_check'])
+        self.assertIn('الوكيل يرفض إجراء السحب.', ask.await_args_list[1].args[3]['message'])
+        self.assertEqual([row.state for row in AIDecision.query.order_by(AIDecision.id)],
+                         ['SENT', 'SENT', 'IGNORED', 'IGNORED'])
+        chat, reply, options = self.telegram.sent[-1]
+        self.assertEqual((chat, options['reply_to']), (-100123, 2))
+        self.assertIn('الدردشة المباشرة على الموقع الرسمي', reply)
+        self.assertIn('البريد الإلكتروني help@example.org', reply)
+
+        self.handle(self.event(message(5, 'السحب ما زال لا يعمل.')), result)
+        self.assertEqual(self.latest().state, 'IGNORED')
+        self.assertEqual(len(self.telegram.sent), 2)
+        self.handle(self.event(message(6, 'لدي مشكلة في السحب.'), user_id=23), result)
+        self.assertEqual(self.latest().state, 'SENT')
+        self.assertEqual(len(self.telegram.sent), 3)
+
     def test_intake_moderation_rechecks_the_exact_message_and_answers_once(self):
         self.setup_agent(mode='AUTO', vision=True, allow_delete=True, chat_cooldown=0,
                          user_cooldown=0, intent_cooldown=0)
@@ -132,6 +165,22 @@ class QueueTests(unittest.TestCase):
         model = self.drain()
         model.assert_awaited_once()
         self.assertEqual(model.call_args.args[1]['message'], 'One')
+
+    def test_additional_official_posts_are_consumed_without_ingestion_or_queue_analysis(self):
+        self.setup_agent(mode='AUTO', additional_channel_ids='-1001234567890')
+        published = self.event(message(77, 'Official announcement', post=True), chat_id=-1001234567890)
+        with patch('ai_assistant.ingest', new=AsyncMock()) as ingest:
+            handled = asyncio.run(self.manager._handle_ai_event(self.account_id, self.telegram, published))
+        self.assertTrue(handled)
+        ingest.assert_not_awaited()
+
+        forwarded = message(1, 'Official announcement', sender_id=22,
+                            fwd_from=SimpleNamespace(from_id=PeerChannel(1234567890)))
+        self.assistant._queue_message(self.agent, self.event(forwarded))
+        self.drain().assert_not_awaited()
+        self.assertEqual(self.latest().state, 'IGNORED')
+        self.assertIn('Публикация официального канала', self.latest().result)
+        self.assertFalse(self.telegram.sent)
 
     def test_rate_limit_persists_message_without_spending_attempt(self):
         self.setup_agent(mode='AUTO')

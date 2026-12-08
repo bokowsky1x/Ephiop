@@ -580,7 +580,10 @@ class CombinedTests(unittest.TestCase):
 
     def test_all_normal_replies_target_the_trigger_not_the_quoted_post(self):
         self.active()
-        self.handle(self.event(helpers.message(sender_id=22, reply_to_msg_id=99)))
+        self.agent.dialogue_enabled = True
+        self.agent.dialogue_alias = 'Арни'
+        db.session.commit()
+        self.handle(self.event(helpers.message(text='Арни, привет!', sender_id=22, reply_to_msg_id=99)))
         self.assertEqual(self.telegram.sent[0][2]['reply_to'], 1)
         self.assertEqual(self.telegram.operations, ['reply'])
 

@@ -43,6 +43,7 @@ def create_app(telegram_manager=None):
             'receipt_recheck': 'BOOLEAN NOT NULL DEFAULT 0',
             'dialogue_override': 'BOOLEAN NOT NULL DEFAULT 0',
             'inherit_project_settings': 'BOOLEAN NOT NULL DEFAULT 0',
+            'additional_channel_ids': "TEXT NOT NULL DEFAULT ''",
             'project_chat_paused': 'BOOLEAN NOT NULL DEFAULT 0',
             'image_generation_enabled': 'BOOLEAN NOT NULL DEFAULT 0',
             'dialogue_alias': "VARCHAR(40) NOT NULL DEFAULT ''",

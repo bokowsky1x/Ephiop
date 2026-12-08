@@ -1,5 +1,8 @@
 import re
 
+from telethon.tl.types import PeerChannel
+from telethon.utils import get_peer_id
+
 from ai_engine import redact
 from ai_links import TELEGRAM_HOSTS, link_allowed, message_links, payment_receipt_reference, target, telegram_channel
 from models import AIAgent, AIExample, AIModerationRule, db
@@ -140,6 +143,22 @@ def moderation_rules(agent_id, message=''):
                      'link. Consider context and use HUMAN_REVIEW when the referenced project is uncertain.',
         ))
     return rules
+
+
+def official_channel_ids(agent):
+    primary = db.session.get(AIAgent, agent.shared_agent_id) if agent.shared_agent_id else agent
+    if primary is None:
+        return set(filter(None, (agent.channel_id,)))
+    return ({agent.channel_id, primary.channel_id} | set(primary.additional_channel_ids.splitlines())) - {'', None}
+
+
+def is_official_channel_post(agent, message, sender_id=None):
+    sender_id = sender_id if sender_id is not None else getattr(message, 'sender_id', None)
+    channel_ids = {str(sender_id)} if type(sender_id) is int and sender_id < 0 else set()
+    for peer in (getattr(message, 'from_id', None), getattr(getattr(message, 'fwd_from', None), 'from_id', None)):
+        if isinstance(peer, PeerChannel):
+            channel_ids.add(str(get_peer_id(peer)))
+    return bool(channel_ids and not channel_ids.isdisjoint(official_channel_ids(agent)))
 
 
 def project_payload(agent, message):

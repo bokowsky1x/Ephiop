@@ -3,6 +3,11 @@ import asyncio
 import re
 import time
 
+from telethon.helpers import add_surrogate, del_surrogate
+from telethon.tl.types import (MessageEntityBlockquote, MessageEntityCode, MessageEntityEmail, MessageEntityMentionName,
+                               MessageEntityPre, MessageEntityTextUrl, MessageEntityUrl)
+
+from ai_links import LINK
 from models import AIMessage
 
 
@@ -23,6 +28,8 @@ DIRECT_TURN = (
     r'(?:привет|здравствуй(?:те)?|ты|вы|что|как|где|когда|почему|можно|скажи|ответь|помоги|'
     r'расскажи|объясни|нарисуй|сгенерируй|hello|hi|hey|can|could|how|what|tell|draw|/image|/картинка)(?!\w)'
 )
+NON_ADDRESS_ENTITIES = (MessageEntityBlockquote, MessageEntityCode, MessageEntityEmail,
+                        MessageEntityPre, MessageEntityTextUrl, MessageEntityUrl)
 
 
 def username_pattern(username):
@@ -48,7 +55,8 @@ async def current_username(client, text):
 def address_prefix(alias):
     if not alias:
         return None
-    return re.compile(rf'^\s*{re.escape(alias)}(?:\s*[,!:?…]|\s*$|\s+(?={DIRECT_TURN}|[^\n]*[?؟፧]\s*$))',
+    return re.compile(rf'^\s*(?:(?:привет|здравствуйте|hello|hi|hey)[\s,!،]+)?'
+                      rf'{re.escape(alias)}(?:\s*[,!:?…،؟፣፡፧]|\s*$|\s+(?={DIRECT_TURN}))',
                       re.IGNORECASE)
 
 
@@ -70,11 +78,23 @@ def ping_result(language):
                 reason='Обращение по имени или @username', fact_ids=[], rule_ids=[])
 
 
-def is_addressed(agent, message, text, reply, username=''):
-    if not agent.dialogue_enabled:
+def is_addressed(agent, message, text, reply, username='', account_user_id=None):
+    if not agent.dialogue_enabled or getattr(message, 'fwd_from', None):
         return False
-    if getattr(message, 'mentioned', False) or (reply and reply['is_ai']):
+    if reply and reply['is_ai']:
         return True
+    entities = getattr(message, 'entities', None) or ()
+    visible = add_surrogate(text)
+    for entity in entities:
+        if isinstance(entity, NON_ADDRESS_ENTITIES):
+            end = entity.offset + entity.length
+            visible = visible[:entity.offset] + '\0' * entity.length + visible[end:]
+    if account_user_id and any(
+            isinstance(entity, MessageEntityMentionName) and entity.user_id == account_user_id
+            and '\0' not in visible[entity.offset:entity.offset + entity.length]
+            for entity in entities):
+        return True
+    text = LINK.sub('\0', del_surrogate(visible))
     handle = username_pattern(username)
     alias = address_prefix(agent.dialogue_alias)
     return bool(is_address_ping(agent, text, username) or (handle and handle.search(text)) or (alias and alias.match(text)))
@@ -105,3 +125,7 @@ def dialogue_payload(agent, addressed, history=()):
 def is_social_dialogue(agent, decision):
     return (getattr(agent, 'dialogue_enabled', False) and getattr(decision, 'addressed_to_agent', False)
             and decision.intent in SOCIAL_INTENTS and decision.classification == 'SAFE' and decision.action == 'REPLY')
+
+
+def allows_social_reply(intent, *, addressed, greetings, has_reply):
+    return addressed or (intent == 'GREETING' and greetings and not has_reply)

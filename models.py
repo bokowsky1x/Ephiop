@@ -267,6 +267,7 @@ class AIAgent(db.Model):
     name = db.Column(db.String(100), nullable=False)
     chat_id = db.Column(db.String(100), unique=True, nullable=False)
     channel_id = db.Column(db.String(100), default='')
+    additional_channel_ids = db.Column(db.Text, default='', nullable=False)
     mode = db.Column(db.String(20), default='OFF', nullable=False)
     consent = db.Column(db.Boolean, default=False, nullable=False)
     semantic_memory = db.Column(db.Boolean, default=False, nullable=False)
