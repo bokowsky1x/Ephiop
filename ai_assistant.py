@@ -8,11 +8,12 @@ import logging
 from types import SimpleNamespace
 
 from telethon import errors
+from telethon.tl.types import MessageMediaEmpty, MessageMediaWebPage
 from telethon.utils import get_peer_id
 
 from ai_dialogue import (DIALOGUE_PAUSE_SECONDS, LOSS_INTENT, LOSS_REPLIES, SOCIAL_INTENTS, allows_social_reply, current_username, dialogue_history,
                          dialogue_payload, is_address_ping, is_addressed, is_social_dialogue, ping_result)
-from ai_engine import (EXTERNAL_CASINO_REQUEST, INFO_INTENTS, SCAM_INTENTS, SUPPORT_INTENTS, WITHDRAWAL_METHOD, AnalysisError, analyze, failure_message,
+from ai_engine import (BONUS_RULE_INTENTS, EXTERNAL_CASINO_REQUEST, INFO_INTENTS, SCAM_INTENTS, SUPPORT_INTENTS, WITHDRAWAL_METHOD, AnalysisError, analyze, failure_message,
                        fingerprint, image_content, redact, redact_message_text, short_template_result, translate_reply)
 from ai_images import generate_picture, image_notice, image_prompt, reserve_image
 from ai_knowledge import ingest, telegram_source, verified_facts, archive
@@ -55,20 +56,6 @@ SUBSCRIPTION_PROMO_REPLIES = {
         'Acompanhe as publicações no nosso canal principal do Telegram. Toda semana publicamos novos códigos promocionais.'
     ),
 }
-PROMO_SPINS_WAGERING_REPLY = {
-    'RUSSIAN': (
-        'У выигрышей с подарочных спинов по промокоду могут быть разные вейджеры. '
-        'Вейджер — это требование к ставкам, которое нужно выполнить, чтобы вывести бонусный выигрыш. '
-        'Для отыгрыша учитываются ставки с основного баланса. '
-        'Пополнение и вывод собственных средств не сбрасывают уже набранный прогресс отыгрыша.'
-    ),
-    'ENGLISH': (
-        'Winnings from promotional free spins can have different wagering requirements. '
-        'A wagering requirement must be met before the bonus winnings can be withdrawn. '
-        'Bets made from your main balance count toward that requirement. '
-        'Depositing or withdrawing your own funds does not reset the wagering progress you have already made.'
-    ),
-}
 WITHDRAWAL_METHOD_REPLY = {
     'RUSSIAN': (
         'Средства выводятся тем же способом, которым вы пополняли счёт. '
@@ -80,7 +67,6 @@ WITHDRAWAL_METHOD_REPLY = {
     ),
 }
 FIXED_INFO_REPLIES = {
-    'PROMO_SPINS_WAGERING': (PROMO_SPINS_WAGERING_REPLY, 'Подготовлен ответ об отыгрыше подарочных спинов'),
     WITHDRAWAL_METHOD: (WITHDRAWAL_METHOD_REPLY, 'Подготовлен ответ о способе вывода'),
     EXTERNAL_CASINO_REQUEST: ({
         'RUSSIAN': 'Я отвечаю на вопросы по этому проекту. Могу подсказать, где найти его правила и контакты поддержки.',
@@ -94,6 +80,8 @@ STAFF_REVIEW = 'Автор имеет права управления чатом
 ALLOWLISTED_RESULT = 'Автор в белом списке этого чата'
 OFFICIAL_POST_RESULT = 'Публикация официального канала проекта'
 SPAM_COMMAND = re.compile(r'(?:спам|/?spam)(?:\s*:\s*(.{1,300}))?', re.I)
+SLASH_COMMAND = re.compile(r'^\s*/(?:spam(?=:)|[^\W\d]\w{0,31}(?:@[A-Za-z0-9_]{3,32})?(?=\s|$))', re.I)
+SLASH_COMMAND_INTENT = 'SLASH_COMMAND'
 FINAL_STATES = {'SENT', 'DELETED', 'BANNED', 'DELETED_BANNED', 'PARTIAL', 'UNCERTAIN', 'RUNNING'}
 logger = logging.getLogger(__name__)
 DELETE_FLAGS = {'PERSONAL_DATA': 'delete_personal_data', 'PAYMENT_DATA': 'delete_payment_data',
@@ -314,6 +302,10 @@ def policy(agent, decision, facts, rules=None):
             available = {fact['id']: fact for fact in facts}
             if not agent.information or not decision.fact_ids or any(value not in available for value in decision.fact_ids):
                 return 'REVIEW', 'Нет подтверждённого свежего источника'
+        elif decision.intent in BONUS_RULE_INTENTS:
+            if (decision.classification != 'SAFE' or decision.action != 'REPLY'
+                    or decision.fact_ids or any(char.isdecimal() for char in decision.reply)):
+                return 'REVIEW', 'Условия бонуса требуют проверки'
         elif decision.intent in SCAM_INTENTS:
             if not agent.scam_detection:
                 return 'REVIEW', 'Защита от мошенничества отключена'
@@ -335,6 +327,17 @@ def remember_assistant_message(agent, decision, sent, text=''):
     if type(getattr(sent, 'id', None)) is int:
         db.session.add(AIMessage(agent_id=agent.id, message_id=sent.id, user_id=decision.user_id,
                                  text=redact(text), fingerprint=fingerprint(sent), is_ai=True))
+
+
+def is_slash_command(message):
+    text = getattr(message, 'raw_text', None) or getattr(message, 'text', '') or ''
+    if not SLASH_COMMAND.match(text):
+        return False
+    media = getattr(message, 'media', None)
+    if isinstance(media, MessageMediaWebPage):
+        return True
+    return ((media is None or isinstance(media, MessageMediaEmpty))
+            and not getattr(message, 'photo', None) and not getattr(message, 'document', None))
 
 
 class AIAssistant:
@@ -441,6 +444,7 @@ class AIAssistant:
             created_at = agent.created_at
             message = event.message
             text = getattr(message, 'raw_text', None) or getattr(message, 'text', '') or ''
+            slash = is_slash_command(message)
             command = (SPAM_COMMAND.fullmatch(text.strip())
                        if getattr(message, 'reply_to_msg_id', None) and not getattr(message, 'edit_date', None) else None)
             if command is not None:
@@ -448,7 +452,7 @@ class AIAssistant:
                 if not owner or not owner.training_admin_username:
                     command = None
             if command is None:
-                decision = self._queue_message(agent, event, collect=collect)
+                decision = self._queue_message(agent, event, collect=collect and not slash)
                 if not decision:
                     return True
                 decision_id = decision.id
@@ -462,11 +466,12 @@ class AIAssistant:
                 if not agent or agent.created_at != created_at or not self.account_ready(agent) or agent.account_id != account_id or agent.chat_id != str(event.chat_id):
                     return True
                 if command is not None:
-                    await self._moderate_spam_reply(agent, client, event, command.group(1))
+                    handled = await self._moderate_spam_reply(agent, client, event, command.group(1))
+                    decision = self._queue_message(agent, event) if slash and not handled else None
                 else:
                     decision = db.session.get(AIDecision, decision_id)
-                    if decision:
-                        await self._process_analysis(agent, client, decision, event)
+                if decision:
+                    await self._process_analysis(agent, client, decision, event)
         return True
 
     async def _moderate_spam_reply(self, agent, client, event, explanation):
@@ -483,9 +488,10 @@ class AIAssistant:
         if (not username or agent.mode not in ('AUTO', 'ASSIST') or not (agent.allow_delete and agent.allow_ban)
                 or not agent.chat_id.startswith('-100') or type(author) is not int or author <= 0
                 or getattr(command, 'sender_id', None) != author or owner.training_admin_id not in (None, author)
-                or type(target_id) is not int or target_id <= 0
-                or AIDecision.query.filter_by(agent_id=agent.id, moderation_command_id=command.id).first()):
+                or type(target_id) is not int or target_id <= 0):
             return
+        if AIDecision.query.filter_by(agent_id=agent.id, moderation_command_id=command.id).first():
+            return True
         reply_peer = getattr(getattr(command, 'reply_to', None), 'reply_to_peer_id', None)
         if reply_peer is not None and get_peer_id(reply_peer) != chat_id:
             return
@@ -537,6 +543,7 @@ class AIAssistant:
             if decision and decision.state == 'READY':
                 decision.state, decision.result = 'REVIEW', failure_message(exc, 'Команда «спам»')
                 db.session.commit()
+        return True
 
     def _queue_message(self, agent, event, *, collect=False):
         message = event.message
@@ -668,7 +675,7 @@ class AIAssistant:
             if event is not None:
                 message = event.message
                 text = getattr(message, 'raw_text', None) or getattr(message, 'text', '') or ''
-                local_check = ((not check_combined_rule and has_blocked_link(agent, message)) or
+                local_check = (is_slash_command(message) or (not check_combined_rule and has_blocked_link(agent, message)) or
                                (agent.dialogue_enabled and not decision.has_image
                                 and not decision.has_reply and is_address_ping(agent, text)))
             if not local_check:
@@ -723,7 +730,8 @@ class AIAssistant:
                 image_count = int(has_image) + sum(row.has_image for row in members)
                 if (extra is None or any(row.state != 'QUEUED' for row in members)
                         or (image_count and not agent.vision) or image_count > MAX_IMAGES
-                        or any(has_blocked_link(agent, part) or is_official_channel_post(agent, part) for part in (message, *extra))):
+                        or any(is_slash_command(part) or has_blocked_link(agent, part) or is_official_channel_post(agent, part)
+                               for part in (message, *extra))):
                     split_intake(decision, members)
                     return
                 parts = sorted([message, *extra], key=lambda part: part.id)
@@ -756,6 +764,20 @@ class AIAssistant:
                         row.sender_role, row.action = sender_role, 'IGNORE'
                         row.model, row.state, row.result = decision.model, decision.state, decision.result
                 db.session.commit()
+                return
+            if is_slash_command(message):
+                window.pop()
+                decision.sender_role = sender_role
+                decision.intent, decision.classification = SLASH_COMMAND_INTENT, 'RULE_VIOLATION'
+                decision.action, decision.confidence, decision.model = 'DELETE', 1.0, 'Фильтр команд'
+                decision.reason = decision.result = 'Слэш-команда в сообщении'
+                decision.state = 'OBSERVED' if agent.mode == 'OBSERVE' else 'REVIEW'
+                if agent.mode == 'AUTO' and agent.allow_delete and sender_role == 'MEMBER':
+                    decision.state = 'READY'
+                db.session.commit()
+                if decision.state == 'READY':
+                    stage = 'Проверка перед действием в Telegram'
+                    await self._execute(decision.id)
                 return
             if blocked_link and not check_combined_rule:
                 window.pop()
@@ -1033,6 +1055,9 @@ class AIAssistant:
         candidate = action if manual else decision.action
         if candidate not in ('REPLY', 'DELETE', 'BAN', 'DELETE_BAN', 'WARN'):
             raise AnalysisError('Выберите ответ, удаление или бан')
+        slash_cleanup = decision.intent == SLASH_COMMAND_INTENT
+        if slash_cleanup and candidate != 'DELETE':
+            raise AnalysisError('Для слэш-команды доступно только удаление сообщения')
         client = self.manager.clients[agent.account_id]
         delete_rights = None
         if candidate == 'DELETE' and decision.payment_record and not manual:
@@ -1118,11 +1143,12 @@ class AIAssistant:
             permissions = delete_rights or await asyncio.wait_for(client.get_permissions(int(agent.chat_id), 'me'), 10)
             if not permissions or not permissions.delete_messages:
                 raise AnalysisError('У аккаунта нет права удалять сообщения в этом чате')
-        if decision.blocked_link:
+        if decision.blocked_link or slash_cleanup:
             current = await asyncio.wait_for(client.get_messages(int(agent.chat_id), ids=decision.message_id), 10)
             if (not current or getattr(current, 'out', False) or fingerprint(current) != decision.fingerprint
-                    or not has_blocked_link(agent, current)):
-                decision.state, decision.result = 'STALE', 'Сообщение со ссылкой изменено или удалено'
+                    or (decision.blocked_link and not has_blocked_link(agent, current))
+                    or (slash_cleanup and not is_slash_command(current))):
+                decision.state, decision.result = 'STALE', 'Исходное сообщение изменено или удалено'
                 db.session.commit()
                 return decision.state
         if candidate in ('BAN', 'DELETE_BAN'):

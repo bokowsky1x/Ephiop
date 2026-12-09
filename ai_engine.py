@@ -17,7 +17,7 @@ WITHDRAWAL_METHOD = 'WITHDRAWAL_METHOD'
 EXTERNAL_CASINO_REQUEST = 'EXTERNAL_CASINO_REQUEST'
 INTENTS = ('GREETING', 'CASUAL_CHAT', 'FOOTBALL_DISCUSSION', 'POST_DISCUSSION', 'INFORMATION',
            'PROMO_INFO_REQUEST', 'BONUS_INFO_REQUEST', 'FREE_SPIN_INFO_REQUEST', 'WAGERING_INFO_REQUEST',
-           'PROMO_CODE_INFO', 'SUBSCRIPTION_PROMO_CODE', 'PROMO_SPINS_WAGERING', 'BONUS_HELP',
+           'PROMO_CODE_INFO', 'SUBSCRIPTION_PROMO_CODE', 'PROMO_SPINS_WAGERING', 'BONUS_DEPOSIT_REQUIREMENT', 'BONUS_HELP',
            'CONTEST_INFO_REQUEST', 'RESULT_INFO_REQUEST', 'HOW_TO_REGISTER',
            'GAMBLING_INSTRUCTIONS', LOSS_INTENT, EXTERNAL_CASINO_REQUEST, 'DEPOSIT_PROBLEM', WITHDRAWAL_METHOD,
            'WITHDRAWAL_PROBLEM', 'BALANCE_PROBLEM',
@@ -32,9 +32,21 @@ INFO_INTENTS = frozenset(('INFORMATION', 'POST_DISCUSSION', 'PROMO_INFO_REQUEST'
                           'FREE_SPIN_INFO_REQUEST', 'WAGERING_INFO_REQUEST', 'PROMO_CODE_INFO',
                           'CONTEST_INFO_REQUEST', 'RESULT_INFO_REQUEST'))
 SCAM_INTENTS = frozenset(('SCAM', 'FAKE_AGENT', 'FAKE_SUPPORT'))
+BONUS_REPLY_GUIDANCE = {
+    'PROMO_SPINS_WAGERING': (
+        'Выигрыши с подарочных спинов по промокоду могут иметь разные вейджеры. Вейджер — требование к ставкам '
+        'для вывода бонусного выигрыша. При отыгрыше учитываются ставки с основного баланса. '
+        'Пополнение и вывод собственных средств не сбрасывают уже набранный прогресс отыгрыша.'
+    ),
+    'BONUS_DEPOSIT_REQUIREMENT': (
+        'Условие пополнения для активации конкретного бонуса нужно проверить в официальных правилах этой акции. '
+        'Сам по себе вейджер показывает требование к отыгрышу и не подтверждает, нужен ли депозит для активации.'
+    ),
+}
+BONUS_RULE_INTENTS = frozenset(BONUS_REPLY_GUIDANCE)
 TEMPLATE_REPLY_INTENTS = SUPPORT_INTENTS | {'MANAGER_VERIFICATION', 'BONUS_HELP', 'SUBSCRIPTION_PROMO_CODE',
-                                           'PROMO_SPINS_WAGERING', WITHDRAWAL_METHOD, EXTERNAL_CASINO_REQUEST}
-DRAFT_INTENTS = INFO_INTENTS | SOCIAL_INTENTS | SCAM_INTENTS
+                                           WITHDRAWAL_METHOD, EXTERNAL_CASINO_REQUEST} | BONUS_RULE_INTENTS
+DRAFT_INTENTS = INFO_INTENTS | SOCIAL_INTENTS | SCAM_INTENTS | BONUS_RULE_INTENTS
 IMAGE_PAYMENT_EVIDENCE = ('PAYMENT_RECORD', 'MESSAGE_TEXT', 'GAME_RESULT', 'OTHER', 'UNCLEAR')
 REVIEW_REASONS = {
     'UNSUPPORTED_FACT': 'В ответе есть утверждение без опоры на подтверждённый источник',
@@ -280,7 +292,7 @@ def check_image_evidence(result, message):
                           intent=intent if intent in payment_intents else 'SUPPORT_REQUEST', action='REPLY',
                           reply='', reason='Платёжный документ или уведомление банка', fact_ids=[], rule_ids=[])
         return
-    if (intent in ('BONUS_HELP', 'PROMO_SPINS_WAGERING') and classification == 'SAFE'
+    if (intent in BONUS_RULE_INTENTS | {'BONUS_HELP'} and classification == 'SAFE'
             and evidence == 'GAME_RESULT' and not has_caption):
         result.update(intent='SIMPLE_REACTION', action='IGNORE', reply='', reason='В сообщении нет запроса о бонусе',
                       fact_ids=[], rule_ids=[])
@@ -391,10 +403,13 @@ async def align_reply_language(app, payload, result):
     result['language'] = language
 
 
-async def draft_reply(app, payload, result):
+async def draft_reply(app, payload, result, *, has_image=False):
     intent, language = result['intent'], result['language']
     if (result['action'] not in ('REPLY', 'WARN') or intent not in DRAFT_INTENTS or language not in LANGUAGE_LABELS
             or result['classification'] in ('PERSONAL_DATA', 'PAYMENT_DATA', 'IDENTITY_DOCUMENT', 'RULE_VIOLATION')):
+        return
+    if intent == 'BONUS_DEPOSIT_REQUIREMENT' and not has_language_hint(payload.get('message')):
+        result.update(action='IGNORE', reason='В сообщении нет вопроса об активации бонуса')
         return
     if intent in INFO_INTENTS and not payload.get('verified_facts'):
         result.update(action='HUMAN_REVIEW', reason='Нет подтверждённого свежего источника')
@@ -412,6 +427,17 @@ async def draft_reply(app, payload, result):
         context.update(verified_facts=payload['verified_facts'], now=payload.get('now'))
         scenario = ('Answer only from the verified_facts provided. Cite the exact IDs supporting the answer. '
                     'If they do not answer this question, return an empty reply and no fact IDs.')
+    elif intent in BONUS_RULE_INTENTS:
+        context.update(bonus_guidance=BONUS_REPLY_GUIDANCE[intent], bonus_image=has_image)
+        scenario = ('Use bonus_guidance as factual reference. Start with the answer to the actual question. '
+                    'Select only the parts that resolve it and paraphrase in one or two natural sentences. '
+                    'Avoid headings and repeating the entire rule. Treat activation, wagering and withdrawal as '
+                    'separate concepts. A display of wagering progress or a multiplier cannot establish a deposit '
+                    'requirement. If the deposit requirement is not confirmed, say it depends on the official '
+                    'terms for that offer. Do not quote any amounts or multipliers or infer account status, '
+                    'eligibility or the terms of a specific offer. When the input is a bonus image with no question, '
+                    'give at most a short, conditional explanation of the general rule. Do not claim to have read an attachment. '
+                    'For a brief follow-up, use the explicitly quoted message only to identify the question.')
     elif intent in SOCIAL_INTENTS:
         context.update(dialogue_history=payload.get('dialogue_history', []), persona=payload.get('dialogue_persona', ''),
                        dialogue_name=payload.get('dialogue_name', ''),
@@ -473,8 +499,11 @@ async def verify_proposed_action(app, payload, result, image):
             'the assistant. Responding to a conversation between other participants is inappropriate '
             'unless the current participant requests relevant project information or needs support or a safety notice. '
             'For an unnecessary unsolicited reply return NO_REPLY_NEEDED. Any claim about the '
-            'project, promotions, dates, rewards or conditions must follow from the cited verified records, '
-            'even in casual dialogue. A source identifier alone is not evidence for a claim. Reject invented '
+            'project, promotions, dates, rewards or conditions must follow from cited verified records or, for '
+            'the bonus-rule scenario, from the supplied bonus_guidance. A source identifier alone is not evidence. '
+            'For a bonus-rule reply check that it answers only the current question in natural language and does '
+            'not invent a deposit requirement, specific terms, wagering figures, or account status. A classified '
+            'bonus image without a caption may receive a short conditional explanation of the approved rule. Reject invented '
             'payment, balance, account, verification or manager status, personal information, impersonation, '
             'actionable gambling instructions, and replies directed at a different participant. If the current '
             'participant asks about an outside casino, wants a comparison with this or another casino, or asks for '
@@ -487,6 +516,8 @@ async def verify_proposed_action(app, payload, result, image):
             {**context, 'intent': intent, 'response_language': result['language'], 'draft': result['reply'],
              'project': payload.get('project'),
              'addressed_to_agent': payload.get('addressed_to_agent', False),
+             'bonus_guidance': BONUS_REPLY_GUIDANCE.get(intent),
+             'bonus_image': intent in BONUS_RULE_INTENTS and bool(image),
              'verified_facts': facts,
              'dialogue_history': payload.get('dialogue_history', []) if intent in SOCIAL_INTENTS else [],
              'now': payload.get('now')},
@@ -619,7 +650,7 @@ async def analyze(app, payload, image=None):
                 and (not payload.get('loss_replies') or not has_language_hint(message))):
             result.update(intent='SIMPLE_REACTION', action='IGNORE', fact_ids=[], rule_ids=[])
     await align_reply_language(app, payload, result)
-    await draft_reply(app, payload, result)
+    await draft_reply(app, payload, result, has_image=bool(image))
     if payload.get('permissions'):
         await verify_proposed_action(app, payload, result, image)
     return result

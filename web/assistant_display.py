@@ -43,6 +43,7 @@ INTENT_LABELS = {
     'MANAGER_VERIFICATION': 'Проверка менеджера',
     'BONUS_HELP': 'Помощь с бонусом или промокодом',
     'PROMO_SPINS_WAGERING': 'Отыгрыш подарочных спинов',
+    'BONUS_DEPOSIT_REQUIREMENT': 'Нужен ли депозит для бонуса',
     'SUBSCRIPTION_PROMO_CODE': 'Запрос промокода за подписку',
     'COMPLAINT': 'Жалоба', 'HOW_TO_REGISTER': 'Регистрация',
     'INFORMATION': 'Справочный вопрос', 'GAMBLING_INSTRUCTIONS': 'Вопрос о правилах игры',
@@ -56,6 +57,7 @@ INTENT_LABELS = {
     'SCAM': 'Мошенничество', 'FAKE_AGENT': 'Поддельный агент',
     'FAKE_SUPPORT': 'Поддельная поддержка', 'SPAM': 'Спам',
     'COMMUNITY_RULE_VIOLATION': 'Нарушение правил', 'UNKNOWN': 'Тема не определена',
+    'SLASH_COMMAND': 'Слэш-команда',
     **{key: CLASSIFICATION_LABELS[key] for key in ('PERSONAL_DATA', 'PAYMENT_DATA', 'IDENTITY_DOCUMENT')},
 }
 

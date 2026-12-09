@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 from openai import APIConnectionError, APIStatusError
 from telethon import errors
-from telethon.tl.types import PeerChannel
+from telethon.tl.types import MessageMediaWebPage, PeerChannel, WebPageEmpty
 
 from ai_engine import AnalysisError
 from ai_queue import MAX_AGE, queue_status, recover_analysis, retry_delay
@@ -71,6 +71,20 @@ class QueueTests(unittest.TestCase):
         self.drain().assert_not_awaited()
         self.assertEqual(self.latest().state, 'IGNORED')
         self.assertEqual(len(self.telegram.sent), 2)
+
+    def test_standalone_slash_commands_are_deleted_without_analysis_or_ban(self):
+        self.setup_agent(mode='AUTO', allow_delete=True, allow_ban=True, block_external_links=True)
+        self.receive(
+            self.event(message(1, '/start')),
+            self.event(message(2, '/help@SomeBot https://example.org', media=MessageMediaWebPage(WebPageEmpty(123)))),
+            self.event(message(3, 'Ссылка https://example.org/help'), user_id=23),
+        )
+        rows = AIDecision.query.order_by(AIDecision.id).all()
+        self.assertEqual([(row.state, row.intent, row.action) for row in rows[:2]],
+                         [('DELETED', 'SLASH_COMMAND', 'DELETE'), ('DELETED', 'SLASH_COMMAND', 'DELETE')])
+        self.assertEqual(rows[2].state, 'QUEUED')
+        self.assertEqual(self.telegram.deleted, [1, 2])
+        self.assertFalse(self.telegram.sent)
 
     def test_text_album_and_follow_up_are_analyzed_once_and_get_one_reply(self):
         self.setup_agent(mode='AUTO', vision=True, language_profile='general', fallback_language='RUSSIAN')

@@ -469,7 +469,7 @@ class AssistantTests(unittest.TestCase):
         self.assertEqual(self.telegram.sent[1][1], template)
         self.assertEqual(self.telegram.sent[1][2]['reply_to'], 2)
 
-    def test_promo_spins_use_the_common_wagering_rule_instead_of_the_chat_template(self):
+    def test_promo_spins_use_only_the_relevant_part_of_the_common_wagering_rule(self):
         self.setup_agent(mode='AUTO', vision=True, fallback_language='RUSSIAN', bonus_help_text='Общий ответ чата')
         result = decision_result(language='RUSSIAN', intent='PROMO_SPINS_WAGERING', reply='Модель придумала вейджер ×50.')
         image_event = self.event(message(1, '', photo=SimpleNamespace(id=10)))
@@ -477,15 +477,44 @@ class AssistantTests(unittest.TestCase):
                 patch('ai_engine.ask', new=AsyncMock(return_value={**result, 'payment_evidence': 'GAME_RESULT'})):
             asyncio.run(self.assistant.handle_message(self.account_id, self.telegram, image_event))
         self.assertEqual(self.latest().state, 'IGNORED')
-        self.handle(self.event(message(2, 'Как отыграть подарочные спины по промокоду?')), result)
+        question = 'С какого баланса идут ставки для отыгрыша подарочных спинов?'
+        answer = 'Для отыгрыша подарочных спинов учитываются ставки с основного баланса.'
+        draft = dict(reply=answer, reply_language='RUSSIAN', fact_ids=[])
+        with patch('ai_engine.ask', side_effect=[result, draft, {'verdict': 'PASS'}]) as ask:
+            event = self.event(message(2, question))
+            asyncio.run(self.assistant.handle_message(self.account_id, self.telegram, event))
         self.assertEqual(self.latest().state, 'SENT')
         sent, options = self.telegram.sent[0][1:]
-        self.assertIn('могут быть разные вейджеры', sent)
-        self.assertIn('ставки с основного баланса', sent)
-        self.assertIn('Пополнение и вывод собственных средств не сбрасывают', sent)
-        self.assertNotIn('×50', sent)
-        self.assertNotIn('Общий ответ чата', sent)
+        self.assertEqual(sent, answer)
         self.assertEqual(options['reply_to'], 2)
+        _, drafting, verification = [call.args[3] for call in ask.await_args_list]
+        self.assertEqual(drafting['message'], question)
+        self.assertIn('Пополнение и вывод', drafting['bonus_guidance'])
+        self.assertEqual(verification['bonus_guidance'], drafting['bonus_guidance'])
+        self.assertNotIn('Общий ответ чата', drafting['bonus_guidance'])
+
+    def test_bonus_deposit_question_uses_activation_guidance_in_participants_language(self):
+        self.setup_agent(mode='AUTO', vision=True, fallback_language='RUSSIAN')
+        result = decision_result(language='SPANISH', intent='BONUS_DEPOSIT_REQUIREMENT', payment_evidence='OTHER')
+        answer = 'Depende de las condiciones de ese bono. El requisito de apuesta no indica si hace falta depositar.'
+        event = self.event(message(text='¿Para estos bonos hay que depositar?', photo=SimpleNamespace(id=42)))
+        with patch('ai_assistant.image_content', return_value={'type': 'input_image'}), \
+                patch('ai_engine.ask', side_effect=[result, dict(reply=answer, reply_language='SPANISH', fact_ids=[]),
+                                                   {'verdict': 'PASS'}]) as ask:
+            asyncio.run(self.assistant.handle_message(self.account_id, self.telegram, event))
+        self.assertIn('для активации', ask.await_args_list[1].args[3]['bonus_guidance'])
+        self.assertEqual((self.latest().language, self.latest().state), ('SPANISH', 'SENT'))
+        self.assertEqual(self.telegram.sent[0][1], answer)
+
+    def test_wagering_reply_with_invented_multiplier_stays_in_review(self):
+        self.setup_agent(mode='AUTO')
+        result = decision_result(language='RUSSIAN', intent='PROMO_SPINS_WAGERING')
+        draft = dict(reply='Вам нужно выполнить вейджер ×50.', reply_language='RUSSIAN', fact_ids=[])
+        with patch('ai_engine.ask', side_effect=[result, draft, {'verdict': 'PASS'}]):
+            event = self.event(message(text='Как отыгрываются подарочные спины?'))
+            asyncio.run(self.assistant.handle_message(self.account_id, self.telegram, event))
+        self.assertEqual(self.latest().state, 'REVIEW')
+        self.assertFalse(self.telegram.sent)
 
     def test_saved_russian_bonus_template_is_translated_for_amharic_and_mixed_questions(self):
         template = 'Ставки с основного баланса учитываются при отыгрыше.'

@@ -50,7 +50,7 @@
       <div class="col-12">
         <label class="form-label" for="bonus-help-text">Ответ про бонусы и промокоды</label>
         <textarea id="bonus-help-text" name="bonus_help_text" class="form-control" rows="3" maxlength="500" aria-describedby="bonus-help" placeholder="Условия отыгрыша указаны в официальных правилах акции. Если статус или прогресс бонуса непонятен, обратитесь в официальную поддержку.">{{ agent.bonus_help_text }}</textarea>
-        <div id="bonus-help" class="form-text">Для отыгрыша подарочных спинов по промокоду действует общий ответ. Для других вопросов агент переведёт этот шаблон. При пустом поле и включённой поддержке укажет на правила акции и официальный контакт.</div>
+        <div id="bonus-help" class="form-text">Для отыгрыша подарочных спинов агент формулирует ответ на основе общего правила. Для других вопросов агент переведёт этот шаблон. При пустом поле и включённой поддержке укажет на правила акции и официальный контакт.</div>
       </div>
       <div class="col-12"><div class="form-check"><input id="support-enabled" name="support_router" class="form-check-input" type="checkbox" {{ 'checked' if agent.support_router }}><label class="form-check-label" for="support-enabled">Направлять в официальную поддержку</label></div></div>
       <div class="col-12"><button class="btn btn-primary" type="submit"><i class="bi bi-check2 me-1"></i>Сохранить поддержку</button></div>

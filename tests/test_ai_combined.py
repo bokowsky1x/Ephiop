@@ -229,7 +229,7 @@ class CombinedTests(unittest.TestCase):
 
         original_permissions = self.telegram.get_permissions
         self.telegram.get_permissions = rights
-        command = self.training_command(text='Spam')
+        command = self.training_command(text='/Spam')
         with patch('ai_assistant.analyze', new=AsyncMock()) as model:
             for _ in range(2):
                 asyncio.run(self.manager._handle_ai_event(self.account_id, self.telegram, command))
@@ -364,6 +364,16 @@ class CombinedTests(unittest.TestCase):
             self.handle(self.training_command(10 + sender, sender=sender))[1].assert_not_awaited()
         self.assertIsNone(self.agent.training_admin_id)
         self.assertEqual(self.telegram.operations, [])
+        self.assertFalse(AIModerationRule.query.count())
+
+    def test_slash_spam_from_a_regular_member_only_removes_the_command(self):
+        self.set_training_admin()
+        self.agent.mode = 'AUTO'
+        db.session.commit()
+        self.event(helpers.message(1, 'Обычное сообщение'))
+        self.handle(self.training_command(text='/spam', sender=44))[1].assert_not_awaited()
+        self.assertEqual(self.telegram.operations, ['delete'])
+        self.assertEqual(self.telegram.deleted, [10])
         self.assertFalse(AIModerationRule.query.count())
 
     def test_spam_command_cannot_ban_or_learn_from_allowlisted_author(self):
