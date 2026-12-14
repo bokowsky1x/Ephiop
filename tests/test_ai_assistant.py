@@ -533,6 +533,34 @@ class AssistantTests(unittest.TestCase):
         self.assertEqual(translate.call_args.args[3], {'text': template, 'target_language': 'Амхарский'})
         self.assertEqual([item[1] for item in self.telegram.sent], [amharic, amharic])
 
+    def test_vietnamese_question_overrides_russian_fallback_and_sender_memory(self):
+        template = 'Условия конкретного бонуса смотрите в правилах акции.'
+        self.setup_agent(mode='AUTO', fallback_language='RUSSIAN', bonus_help_text=template,
+                         chat_cooldown=0, user_cooldown=0, intent_cooldown=0)
+        db.session.add(AIUserContext(agent_id=self.agent.id, user_id='22', language='RUSSIAN'))
+        db.session.commit()
+        vietnamese = 'Bạn có thể xem điều kiện của khoản thưởng trong thể lệ chương trình.'
+        with patch('ai_engine.ask', new=AsyncMock(return_value={'text': vietnamese})) as translate:
+            for message_id, question in enumerate(('Tôi xem điều kiện bonus ở đâu?', 'Cho hoi bonus nay co dieu kien gi?'), 1):
+                self.handle(self.event(message(message_id, question)),
+                            decision_result(language='RUSSIAN', intent='BONUS_HELP'))
+                self.assertEqual((self.latest().state, self.latest().language), ('SENT', 'VIETNAMESE'))
+        translate.assert_awaited_once()
+        self.assertEqual(translate.call_args.args[3], {'text': template, 'target_language': 'Вьетнамский'})
+        self.assertEqual([item[1] for item in self.telegram.sent], [vietnamese, vietnamese])
+        self.assertEqual(AIUserContext.query.one().language, 'VIETNAMESE')
+
+    def test_vietnamese_translation_in_another_latin_language_stays_in_review(self):
+        self.setup_agent(mode='AUTO', fallback_language='RUSSIAN', bonus_help_text='Проверьте правила акции.')
+        with patch('ai_engine.ask', new=AsyncMock(side_effect=[
+                {'text': 'Check the promotion rules.'}, {'matches_target_language': False}])) as ask:
+            self.handle(self.event(message(text='Tôi xem điều kiện bonus ở đâu?')),
+                        decision_result(language='ENGLISH', intent='BONUS_HELP'))
+        self.assertEqual(ask.call_args.args[1], 'translated_reply_language')
+        self.assertEqual((self.latest().state, self.latest().language), ('REVIEW', 'VIETNAMESE'))
+        self.assertIn('Язык перевода шаблона не подтверждён', self.latest().result)
+        self.assertFalse(self.telegram.sent)
+
     def test_bonus_template_translation_in_the_wrong_script_stays_in_review(self):
         template = 'Условия отыгрыша указаны в правилах акции.'
         self.setup_agent(mode='AUTO', fallback_language='AMHARIC', bonus_help_text=template)
@@ -573,10 +601,11 @@ class AssistantTests(unittest.TestCase):
         event = self.event(message(text='¿Cuál es el código promocional por suscripción?'))
         result = decision_result(language='SPANISH', intent='SUBSCRIPTION_PROMO_CODE')
         translation = 'Tu código por suscripción es {KEEP_0}. Consulta nuestro canal de Telegram cada semana.'
-        with patch('ai_engine.ask', new=AsyncMock(return_value={'text': translation})) as translate:
+        with patch('ai_engine.ask', new=AsyncMock(side_effect=[
+                {'text': translation}, {'matches_target_language': True}])) as translate:
             _, model = self.handle(event, result)
         self.assertEqual(model.call_args.args[1]['preferred_language'], 'UNKNOWN')
-        template = translate.call_args.args[3]
+        template = translate.await_args_list[0].args[3]
         self.assertEqual(template['target_language'], 'Испанский')
         self.assertNotIn(event.message.text, template['text'])
         self.assertIn('<b>SAVE-42</b>', self.telegram.sent[0][1])
@@ -1007,6 +1036,9 @@ class AssistantTests(unittest.TestCase):
                 self.assertEqual(payload['draft'], 'Of course, we can chat.')
                 self.assertEqual(payload['response_language'], 'ENGLISH')
                 return {'verdict': 'PASS'}
+            if name == 'translated_reply_language':
+                self.assertEqual(payload['target_language'], 'Английский')
+                return {'matches_target_language': True}
             self.assertEqual(name, 'approved_reply_translation')
             self.assertEqual(payload['target_language'], 'Английский')
             return {'text': 'Of course, we can chat.'}

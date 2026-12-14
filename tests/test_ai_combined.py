@@ -593,7 +593,8 @@ class CombinedTests(unittest.TestCase):
         self.agent.dialogue_enabled = True
         self.agent.dialogue_alias = 'Арни'
         db.session.commit()
-        self.handle(self.event(helpers.message(text='Арни, привет!', sender_id=22, reply_to_msg_id=99)))
+        self.handle(self.event(helpers.message(text='Арни, привет!', sender_id=22, reply_to_msg_id=99)),
+                     helpers.decision_result(language='RUSSIAN', reply='Привет!'))
         self.assertEqual(self.telegram.sent[0][2]['reply_to'], 1)
         self.assertEqual(self.telegram.operations, ['reply'])
 

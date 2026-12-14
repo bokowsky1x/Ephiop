@@ -140,10 +140,10 @@ async def evaluate_replay(app, run_id, created_at, snapshot):
             raise AnalysisError('Настройки или разрешение передачи данных изменились. Тест отменён')
         if result is None:
             result = await analyze(app, {**payload, 'approved_examples': selected['examples']}, image)
+            result['language'] = resolve_message_language(payload['message'], result['language'], agent.fallback_language,
+                                                          has_image=bool(image))
         decision = SimpleNamespace(**result, has_image=bool(image),
                                    addressed_to_agent=snapshot['payload']['addressed_to_agent'])
-        decision.language = resolve_message_language(payload['message'], decision.language, agent.fallback_language,
-                                                       has_image=bool(image))
         policy_state, reason = policy(agent, decision, snapshot['facts'], snapshot['rules'])
         outcome = {key: getattr(decision, key) for key in EXPECTED_VALUES if key != 'policy_state'}
         outcome.update(policy_state=policy_state, confidence=decision.confidence, reply=redact(decision.reply, 1000),

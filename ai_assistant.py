@@ -354,9 +354,9 @@ class AIAssistant:
                              shared_template=False, configured_scenario=False):
         same_script = matches_language_script(source, target_language)
         ambiguous_template = configured_scenario and LANGUAGE_SCRIPTS.get(target_language) in (None, 'LATIN')
-        if source_language == target_language and not ambiguous_template and (
-                not shared_template or (same_script and (target_language != 'CUSTOM' or
-                    project_settings_owner(agent).custom_language == agent.custom_language))):
+        if (source_language == target_language and same_script and not ambiguous_template
+                and (not shared_template or target_language != 'CUSTOM'
+                     or project_settings_owner(agent).custom_language == agent.custom_language)):
             return source
         target = agent.custom_language if target_language == 'CUSTOM' else LANGUAGE_LABELS.get(target_language)
         if not target:
@@ -885,7 +885,8 @@ class AIAssistant:
                     decision.model = 'Запрос промокода' if fixed_question['intent'] == 'SUBSCRIPTION_PROMO_CODE' else fixed_question['reason']
             for key, value in result.items():
                 setattr(decision, key, value)
-            decision.language = resolve_message_language(text, decision.language, preferred_language, has_image=has_image)
+            if not handled_locally:
+                decision.language = resolve_message_language(text, decision.language, preferred_language, has_image=has_image)
             stage = 'Проверка результата анализа'
             decision.reason = redact(decision.reason, 500)
             decision.state, decision.result = policy(agent, decision, verified_facts(agent), rules)
@@ -921,7 +922,7 @@ class AIAssistant:
                         {'text': '[PRIVATE MESSAGE]'}, synchronize_session='fetch')
             if not handled_locally:
                 agent.last_analysis_at, agent.last_error = datetime.utcnow(), ''
-                if decision.state != 'STALE' and language_hint and result['language'] in known_languages:
+                if decision.state != 'STALE' and language_hint and decision.language in known_languages:
                     if memory is None:
                         db.session.add(AIUserContext(agent_id=agent.id, user_id=user_id, language=decision.language))
                     else:

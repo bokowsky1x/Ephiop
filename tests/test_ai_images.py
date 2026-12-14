@@ -32,7 +32,7 @@ class ImageGenerationTests(unittest.TestCase):
 
     def test_username_requires_exact_handle_and_caches_lookup(self):
         self.setup_images()
-        reply = helpers.decision_result(intent='CASUAL_CHAT')
+        reply = helpers.decision_result(language='RUSSIAN', intent='CASUAL_CHAT', reply='Привет!')
         with patch('ai_assistant.analyze', new=AsyncMock(return_value=reply)) as analyze:
             asyncio.run(self.submit(1, '@RetroAgentOther привет'))
             self.assertFalse(analyze.call_args.args[1]['addressed_to_agent'])
@@ -46,7 +46,7 @@ class ImageGenerationTests(unittest.TestCase):
         db.session.add(AIAgent(account_id=self.account_id, name='Second agent', chat_id='-100124',
                                mode='AUTO', consent=True, dialogue_enabled=True, image_generation_enabled=True))
         db.session.commit()
-        reply = helpers.decision_result(language='RUSSIAN', intent='CASUAL_CHAT')
+        reply = helpers.decision_result(language='RUSSIAN', intent='CASUAL_CHAT', reply='Понял запрос.')
         picture = BytesIO(b'picture')
         with (patch('ai_assistant.analyze', new=AsyncMock(return_value=reply)),
               patch('ai_assistant.generate_picture', new=AsyncMock(return_value=picture)) as generate):

@@ -1,6 +1,6 @@
 from collections import Counter
 import re
-from unicodedata import name
+from unicodedata import combining, name, normalize
 from urllib.parse import urlsplit
 
 
@@ -9,42 +9,76 @@ LANGUAGE_LABELS = {
     'ENGLISH': 'Английский', 'RUSSIAN': 'Русский', 'UKRAINIAN': 'Украинский',
     'SPANISH': 'Испанский', 'PORTUGUESE': 'Португальский', 'FRENCH': 'Французский',
     'ARABIC': 'Арабский', 'HINDI': 'Хинди', 'BENGALI': 'Бенгальский', 'CHINESE': 'Китайский', 'TURKISH': 'Турецкий',
-    'INDONESIAN': 'Индонезийский', 'CUSTOM': 'Другой язык',
+    'INDONESIAN': 'Индонезийский', 'VIETNAMESE': 'Вьетнамский', 'THAI': 'Тайский',
+    'JAPANESE': 'Японский', 'KOREAN': 'Корейский', 'CUSTOM': 'Другой язык',
 }
 NOTICE_LANGUAGES = {'AMHARIC', 'AMHARIC_LATIN', 'OROMO', 'ENGLISH', 'RUSSIAN'}
-NON_LANGUAGE_TEXT = re.compile(r'\[PRIVATE\]|(?:https?://|www\.|t\.me/)\S+|[\w.+-]+@[\w.-]+\.[a-z]{2,}|(?<!\w)[@#][\w-]+', re.I)
+NON_LANGUAGE_TEXT = re.compile(r'\[PRIVATE(?: MESSAGE)?\]|(?:https?://|www\.|t\.me/)\S+|[\w.+-]+@[\w.-]+\.[a-z]{2,}|(?<!\w)[@#][\w-]+', re.I)
+VIETNAMESE_MARKED_WORD = re.compile(r'\b\w*[ơưấầẩẫậắằẳẵặếềểễệốồổỗộớờởỡợứừửữựỉủảỹịụọạ]\w*\b')
+VIETNAMESE_PHRASE = re.compile(
+    r'\b(?:xin chao|chao ban|cho hoi|cam on ban|khong nhan|tai khoan|nap tien|rut tien|ma khuyen mai|giup minh|'
+    r'vui long|ho tro|bao lau|dung vay)\b')
 SCRIPT_LANGUAGES = {'ETHIOPIC': 'AMHARIC', 'CYRILLIC': 'RUSSIAN', 'ARABIC': 'ARABIC',
-                    'BENGALI': 'BENGALI', 'DEVANAGARI': 'HINDI', 'CJK': 'CHINESE'}
+                    'BENGALI': 'BENGALI', 'DEVANAGARI': 'HINDI', 'CJK': 'CHINESE',
+                    'JAPANESE': 'JAPANESE', 'HANGUL': 'KOREAN', 'THAI': 'THAI'}
 LANGUAGE_SCRIPTS = {language: script for script, language in SCRIPT_LANGUAGES.items()} | {
     'UKRAINIAN': 'CYRILLIC',
     **dict.fromkeys(('AMHARIC_LATIN', 'OROMO', 'ENGLISH', 'SPANISH', 'PORTUGUESE',
-                     'FRENCH', 'TURKISH', 'INDONESIAN'), 'LATIN'),
+                     'FRENCH', 'TURKISH', 'INDONESIAN', 'VIETNAMESE'), 'LATIN'),
 }
 
 
+def language_text(text):
+    return normalize('NFC', NON_LANGUAGE_TEXT.sub(' ', str(text or ''))).strip()
+
+
 def has_language_hint(text):
-    return any(char.isalpha() for char in NON_LANGUAGE_TEXT.sub('', str(text or '')))
+    return any(char.isalpha() for char in language_text(text))
 
 
 def primary_script(text):
-    prose = NON_LANGUAGE_TEXT.sub('', text)
-    counts = Counter(name(char, '').partition(' ')[0] for char in prose if char.isalpha())
+    counts = Counter(name(char, '').partition(' ')[0] for char in language_text(text) if char.isalpha())
+    kana = counts.pop('HIRAGANA', 0) + counts.pop('KATAKANA', 0)
+    if kana:
+        counts['JAPANESE'] = kana + counts.pop('CJK', 0)
     return counts.most_common(1)[0][0] if counts else None
 
 
+def distinctive_language(text, script):
+    prose = language_text(text).casefold()
+    if script == 'CYRILLIC':
+        if any(letter in prose for letter in 'іїєґ'):
+            return 'UKRAINIAN'
+        if any(letter in prose for letter in 'ъыэё'):
+            return 'RUSSIAN'
+    if script == 'LATIN':
+        if len(VIETNAMESE_MARKED_WORD.findall(prose)) >= 2:
+            return 'VIETNAMESE'
+        without_tones = ''.join(char for char in normalize('NFD', prose.replace('đ', 'd')) if not combining(char))
+        if VIETNAMESE_PHRASE.search(' '.join(re.findall(r'[a-z]+', without_tones))):
+            return 'VIETNAMESE'
+    return None
+
+
 def matches_language_script(text, language):
+    script = primary_script(text)
     expected = LANGUAGE_SCRIPTS.get(language)
-    return expected is None or primary_script(text) in (expected, None)
+    if expected is None or script is None:
+        return True
+    if script != expected:
+        return False
+    return distinctive_language(text, script) in (None, language)
 
 
 def resolve_message_language(text, detected, preferred, *, has_image=False):
     if not has_language_hint(text) and (has_image or detected in ('UNKNOWN', 'MIXED')):
         return preferred
-    if detected not in ('UNKNOWN', 'MIXED'):
-        return detected
     script = primary_script(text)
-    if script == 'CYRILLIC' and any(letter in text.casefold() for letter in 'іїєґ'):
-        return 'UKRAINIAN'
+    distinctive = distinctive_language(text, script)
+    if distinctive:
+        return distinctive
+    if detected in LANGUAGE_LABELS and matches_language_script(text, detected):
+        return detected
     return SCRIPT_LANGUAGES.get(script, 'UNKNOWN')
 
 
